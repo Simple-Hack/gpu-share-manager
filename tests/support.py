@@ -16,9 +16,9 @@ class LocalCase(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
+        self.root = Path(tmp.name).resolve()
         env = patch.dict(os.environ, GPU_MANAGER_DATA_DIR=str(self.root / "data"),
-                         USERPROFILE=tmp.name, HOME=tmp.name)
+                         USERPROFILE=str(self.root), HOME=str(self.root))
         env.start()
         self.addCleanup(env.stop)
         self.assertEqual(Path.home(), self.root)
