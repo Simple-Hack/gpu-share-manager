@@ -1,0 +1,109 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    name: Tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Python unit tests
+        run: python -B -m unittest discover -s tests -v
+      - name: Web UI tests
+        run: node --test tests/web.test.js
+
+  linux-scripts:
+    name: Linux Scripts & Python Compile
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Shell syntax & LF line-ending check
+        run: |
+          sh -n install.sh
+          bash -n install.sh
+          bash -n installer/linux/install.sh
+          bash -n installer/linux/uninstall.sh
+          bash -n installer/linux/gpu-share
+          python3 -c "
+          from pathlib import Path
+          for p in ('install.sh', 'installer/linux/install.sh', 'installer/linux/uninstall.sh', 'installer/linux/gpu-share'):
+              assert b'\r' not in Path(p).read_bytes(), f'{p} must use LF line endings'
+          "
+      - name: Python bytecode compile check
+        run: python3 -B -m compileall -q app installer tests
+
+  windows-build:
+    name: Windows C# & XAML Build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate install.ps1 syntax & ASCII
+        shell: pwsh
+        run: |
+          $raw = [System.IO.File]::ReadAllBytes('install.ps1')
+          if ($raw | Where-Object { $_ -ge 128 }) { throw 'install.ps1 must stay pure ASCII' }
+          $errs = $null
+          [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path 'install.ps1').Path, [ref]$null, [ref]$errs) | Out-Null
+          if ($errs.Count -gt 0) { throw ($errs | Out-String) }
+      - name: Compile Windows desktop exe, uninstaller & setup
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          powershell -NoProfile -ExecutionPolicy Bypass -File app\build.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'app\build.ps1 failed' }
+          $fx = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319'
+          & "$fx\csc.exe" /nologo /codepage:65001 /optimize+ /win32icon:app\gpu.ico `
+            /reference:"$fx\WPF\WindowsBase.dll" /reference:"$fx\WPF\PresentationCore.dll" `
+            /reference:"$fx\WPF\PresentationFramework.dll" /reference:"$fx\System.Xaml.dll" `
+            /target:winexe /out:ci_uninstall.exe installer\Uninstall.cs
+          if ($LASTEXITCODE -ne 0) { throw 'Uninstall.cs compile failed' }
+          Set-Content -LiteralPath ci_stub.txt -Value 'ok' -NoNewline
+          Compress-Archive -Path ci_stub.txt -DestinationPath ci_payload.zip -Force
+          & "$fx\csc.exe" /nologo /codepage:65001 /optimize+ /win32icon:app\gpu.ico `
+            /reference:System.Windows.Forms.dll /reference:System.IO.Compression.dll `
+            /reference:"$fx\WPF\WindowsBase.dll" /reference:"$fx\WPF\PresentationCore.dll" `
+            /reference:"$fx\WPF\PresentationFramework.dll" /reference:"$fx\System.Xaml.dll" `
+            /resource:ci_payload.zip,payload.zip /target:winexe /out:ci_setup.exe installer\Setup.cs
+          if ($LASTEXITCODE -ne 0) { throw 'Setup.cs compile failed' }
+      - name: Validate WPF XAML files
+        shell: pwsh
+        run: |
+          powershell.exe -NoProfile -STA -Command @'
+          $ErrorActionPreference = 'Stop'
+          Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
+          $asm = [System.Reflection.Assembly]::LoadFrom((Resolve-Path 'GPU 共享管理器.exe').Path)
+          $read = { param($n) $s = $asm.GetManifestResourceStream($n); $r = New-Object System.IO.StreamReader($s); $t = $r.ReadToEnd(); $r.Dispose(); $t }
+          $desktop = & $read 'desktop.xaml'
+          [System.Windows.Markup.XamlReader]::Parse($desktop) | Out-Null
+          $a = $desktop.IndexOf('<Window.Resources>')
+          $b = $desktop.IndexOf('</Window.Resources>') + '</Window.Resources>'.Length
+          $res = $desktop.Substring($a, $b - $a).Replace('Window.Resources', 'UserControl.Resources')
+          foreach ($x in @('Borrower.xaml', 'Files.xaml', 'Hosts.xaml', 'Monitor.xaml', 'Tutorial.xaml')) {
+            $body = (& $read $x).Replace('<!--styles-->', $res)
+            [System.Windows.Markup.XamlReader]::Parse($body) | Out-Null
+          }
+          Write-Host 'ALL_6_XAML_VERIFIED'
+          '@
