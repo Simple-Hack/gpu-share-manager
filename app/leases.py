@@ -1,11 +1,12 @@
 """Desktop controller for the GPU gateways using encrypted one-shot connection codes."""
 import asyncio
 import base64
+from concurrent.futures import Future
+from contextlib import contextmanager
 import hashlib
 import importlib.util
 import ipaddress
 import json
-import os
 from pathlib import Path
 import queue
 import re
@@ -63,6 +64,68 @@ def data_root(target):
     return hosts_store.host_data_dir(target)
 
 
+def public_row(row):
+    """列表只展示公开状态，离线读取历史也不返回封存的连接配置。"""
+    return {k: v for k, v in row.items() if k not in (
+        "public_key", "peer_id", "sealed_profile", "sealed_code", "sealed_et_room",
+        "relay_ip", "ts_backup_peer_id", "ts_backup_bind", "workspace_origin")}
+
+
+@contextmanager
+def _host_editor(target, manager):
+    """离线命令也要遵守桌面端和后台持有的主机锁。"""
+    if manager is not None:
+        with manager.guard:
+            yield manager
+        return
+    root = data_root(target)
+    root.mkdir(parents=True, exist_ok=True)
+    with (root / "manager.lock").open("a+b") as lock:
+        try:
+            platform_compat.lock_file_nonblocking(lock)
+        except OSError as exc:
+            raise RuntimeError("该主机正由另一管理器负责，请在该管理器中修改。") from exc
+        yield Manager(root, target) if target in hosts_store.load_hosts() else None
+
+
+def edit_host(target, host, manager=None, *, expected=None):
+    """共享写入入口。host 为 None 时移除配置，保留历史。"""
+    cfg = hosts_store.normalize_host(host) if host is not None else None
+    if cfg and cfg["id"] != target:
+        raise ValueError("主机标识不一致。")
+    with _host_editor(target, manager) as owner:
+        if expected is not None and (not owner or owner.config != expected):
+            raise ValueError("探测期间主机配置已变化，请重新刷新。")
+        if owner:
+            old = hosts_store.workspace_origin(owner.config)
+            moved = cfg is None or old != hosts_store.workspace_origin(cfg)
+            if owner.has_active() and (moved or cfg["port"] != owner.config["port"]):
+                raise ValueError("该主机仍有生效中或待核实的授权，请先撤销后再移除主机或修改连接、根目录和端口。")
+            # 旧记录没有主目录快照。在变更原配置前一次性补齐，不覆盖已有快照。
+            if moved and any(not r.get("workspace_origin") for r in owner.rows.values()):
+                owner.save({u: dict(r, workspace_origin=r.get("workspace_origin") or old)
+                            for u, r in owner.rows.items()})
+        if cfg is None:
+            hosts_store.remove_host(target)
+            if manager is not None:
+                manager.stop_event.set()
+            return
+        saved = hosts_store.upsert_host(cfg)
+        if owner:
+            owner.config = saved
+        return saved
+
+
+def refresh_inventory(cfg, probed, manager=None):
+    """桌面端、Web 和离线 CLI 的刷新方式保持一致，只替换显卡清单与卡池。"""
+    count = int(probed["gpu_count"])
+    inventory = probed["gpu_inventory"]
+    pool = hosts_store.refreshed_gpu_pool(cfg, count, inventory)
+    updated = dict(cfg, gpu_count=count, gpu_inventory=inventory,
+                   gpu_model=probed["gpu_model"], enabled_gpus=pool)
+    return edit_host(cfg["id"], updated, manager, expected=cfg)
+
+
 def audit(unit, stop=False, *, target):
     """Read successful authentication events only for this service. Do not store log contents."""
     validate_unit(unit)
@@ -102,12 +165,12 @@ print(json.dumps(result))
     return json.loads(out.splitlines()[-1])
 
 
-def purge_remote(unit, extra_dirs, *, target):
+def purge_remote(unit, extra_dirs, *, target, origin=None):
     """Safely delete the remote workspace and extra directories when deleting a record."""
     validate_unit(unit)
-    cfg = gateway.target_config(target)
+    cfg = hosts_store.workspace_config(gateway.target_config(target), origin)
     payload = PROBE.read_bytes() + f"\ndispatch_auto_purge({unit!r},{extra_dirs!r},{cfg!r})\n".encode("utf-8")
-    cmd, env = gateway.owner_python_cmd(target)
+    cmd, env = gateway.owner_python_cmd(target, host_cfg=cfg)
     result = sp.run(cmd, input=payload, env=env,
                     stdout=sp.PIPE, stderr=sp.DEVNULL, timeout=300, **platform_compat.sp_kwargs())
     if result.returncode:
@@ -132,10 +195,21 @@ def describe(error):
 class Session:
     def __init__(self):
         self.stop = threading.Event()
-        self.changing = False
+        self.stopped = Future()
+        self.change = None
         self.changes = queue.Queue()
         self.writers = set()
         self.writers_lock = threading.Lock()
+
+    @property
+    def changing(self):
+        return self.change is not None and not self.change.done()
+
+    def request_change(self, *command):
+        # 调用方持有 Manager.guard，每条授权同时只允许一次变更。
+        self.change = Future()
+        self.changes.put(command)
+        return self.change
 
     def register_writer(self, writer):
         with self.writers_lock:
@@ -279,7 +353,7 @@ class Manager:
         tmp = self.root / f"history.{secrets.token_hex(4)}.tmp"
         try:
             tmp.write_text(json.dumps(rows, ensure_ascii=False, indent=2), encoding="utf-8")
-            os.replace(tmp, self.path)
+            platform_compat.replace_file(tmp, self.path)
             self.rows = rows
         finally:
             tmp.unlink(missing_ok=True)
@@ -441,12 +515,11 @@ class Manager:
                        for u2, r in self.rows.items() if u2 != unit):
                     raise ValueError("该 Tailscale 设备在此主机已有生效中的授权，请先结束原授权或选择另一台设备。")
                 node, ts_bind, is_self, ts_status = check_tailscale_peer(peer)
-                session.changing = True
-                session.changes.put((
+                return session.request_change(
                     "backup_ts", unit, 0,
                     {"peer_ip": peer, "peer_id": node["ID"], "ts_bind": ts_bind,
                      "is_self": is_self, "node": node, "ts_status": ts_status},
-                ))
+                )
             elif nm == "tailscale":
                 kind = (str(backup_kind or "easytier")).lower()
                 if kind != "easytier":
@@ -454,8 +527,7 @@ class Manager:
                 rel = str(et_relay or "").strip()
                 if rel and rel != "auto":
                     easytier_engine.validate_relay_url(rel)
-                session.changing = True
-                session.changes.put(("backup_et", unit, 0, {"et_relay": rel}))
+                return session.request_change("backup_et", unit, 0, {"et_relay": rel})
             else:
                 raise ValueError("局域网直连模式无需跨网备用通道。")
 
@@ -576,14 +648,14 @@ class Manager:
             row = self.rows.get(unit)
             if not row or row["state"] not in CLOSED:
                 raise RuntimeError("服务尚未确认关闭，暂不能删除。")
-        self.run_task(self.purge_and_delete, unit)
+        return self.run_task(self.purge_and_delete, unit)
 
     def purge_and_delete(self, unit):
         row = self.snapshot().get(unit)
         if not row or row["state"] not in CLOSED:
             raise RuntimeError("记录状态已变化，请重新选择。")
         extra_dirs = hosts_store.resolve_row_extra_dirs(row, self.config)
-        purge_remote(unit, extra_dirs, target=self.target)
+        purge_remote(unit, extra_dirs, target=self.target, origin=row.get("workspace_origin"))
         self.delete_closed(unit, force=True)
 
     def finish(self, unit, state):
@@ -599,14 +671,14 @@ class Manager:
                 self.package(unit).unlink(missing_ok=True)
             if unit in self.delete_after:
                 extra_dirs = hosts_store.resolve_row_extra_dirs(self.rows[unit], self.config)
-                purge_remote(unit, extra_dirs, target=self.target)
+                purge_remote(unit, extra_dirs, target=self.target, origin=self.rows[unit].get("workspace_origin"))
                 self.delete_closed(unit, force=True)
         except Exception as exc:
             if not stopped and unit in self.rows and self.rows[unit]["state"] not in CLOSED:
                 self.update(unit, state="待核实")
-                self.events.put(("error", "请检查该条记录并重试收回。" + describe(exc)))
+                raise RuntimeError("请检查该条记录并重试收回。" + describe(exc)) from exc
             else:
-                self.events.put(("error", "授权已停止，但未能完成组机目录清理，记录已保留。" + describe(exc)))
+                raise RuntimeError("授权已停止，但未能完成组机目录清理，记录已保留。" + describe(exc)) from exc
         finally:
             self.delete_after.discard(unit)
 
@@ -614,24 +686,38 @@ class Manager:
         """A previous UI disappeared. Never restart a listener automatically."""
         for unit, row in self.snapshot().items():
             if row["state"] == "待核实":
-                self.finish(unit, "已到期" if row["expires"] is not None and time.time() >= row["expires"] else "已撤销")
+                try:
+                    self.finish(unit, "已到期" if row["expires"] is not None and time.time() >= row["expires"] else "已撤销")
+                except Exception as exc:
+                    # 一条授权未能收回时，其余记录仍需核实。
+                    self.events.put(("error", f"{unit} · {describe(exc)}"))
 
-    def run_task(self, fn, *args):
+    def run_task(self, fn, *args, completion=None):
+        # 仅本次调用持有该回执，桌面端仍然接收原有事件。
+        completion = completion or Future()
         with self.guard:
             if self.pending or self.stop_event.is_set():
                 raise RuntimeError("请等待正在开通或回收的操作完成。")
             self.workers += 1
 
         def work():
+            result = error = None
             try:
-                fn(*args)
-            except Exception as error:
-                self.events.put(("error", describe(error)))
+                result = fn(*args)
+            except Exception as exc:
+                error = describe(exc)
+                self.events.put(("error", error))
             finally:
                 with self.guard:
                     self.workers -= 1
                 self.events.put(("ready", ""))
+                if not completion.done():
+                    if error is not None:
+                        completion.set_exception(RuntimeError(error))
+                    else:
+                        completion.set_result(result)
         threading.Thread(target=work, daemon=True).start()
+        return completion
 
     def revoke(self, unit, delete=False):
         with self.guard:
@@ -643,10 +729,11 @@ class Manager:
                     self.delete_after.add(unit)
                 session.stop.set()
                 self.update(unit, state="收回中")
+                return session.stopped
             elif not self.pending and self.rows[unit]["state"] == "待核实":
                 if delete:
                     self.delete_after.add(unit)
-                self.run_task(self.finish, unit, "已撤销")
+                return self.run_task(self.finish, unit, "已撤销")
             else:
                 raise ValueError("记录状态已变化，请重新选择。")
 
@@ -665,8 +752,7 @@ class Manager:
                     raise ValueError("请重新选择有效期。")
             elif not 1 <= minutes <= 525600:
                 raise ValueError("每次可增加 1 至 525600 分钟。")
-            session.changing = True
-            session.changes.put(("time", unit, revision + 1, minutes * 60))
+            return session.request_change("time", unit, revision + 1, minutes * 60)
 
     def adjust_gpus(self, unit, revision, gpus):
         with self.guard:
@@ -679,10 +765,10 @@ class Manager:
             gateway.validate_cards(self.target, gpus)
             if gpus == row.get("gpus"):
                 raise ValueError("显卡选择未发生变化。")
-            session.changing = True
-            session.changes.put(("gpus", unit, revision + 1, gpus))
+            return session.request_change("gpus", unit, revision + 1, gpus)
 
     async def apply_change(self, info, session, rev, seconds):
+        reply = session.change
         unit = info["unit"]
         before = time.monotonic()
         original = info["deadline"]
@@ -702,15 +788,18 @@ class Manager:
                               revision=rev, adjusted=time.time(), keep_error=False)
                 self.update(unit, **fields)
                 info.update(deadline=limit, revision=rev, keep_at=before)
+                reply.set_result(unit)
                 self.events.put(("adjusted", unit))
         except Exception as exc:
+            message = "未能核实新的期限，不能按新期限继续使用。请检查网络并重试。\n" + describe(exc)
+            reply.set_exception(RuntimeError(message))
             if not (session.stop.is_set() or self.stop_event.is_set()):
-                self.events.put(("error", "未能核实新的期限，不能按新期限继续使用。请检查网络并重试。\n" + describe(exc)))
+                self.events.put(("error", message))
         finally:
-            session.changing = False
             self.events.put(("row", unit))
 
     async def apply_gpu_change(self, info, session, rev, new_gpus):
+        reply = session.change
         unit = info["unit"]
         before = time.monotonic()
         old_set = set(str(info.get("gpus", "")).split(","))
@@ -724,12 +813,15 @@ class Manager:
                     raise ValueError("授权已结束，不能继续调整显卡。")
                 self.update(unit, gpus=remote_gpus, revision=rev, adjusted=time.time(), keep_error=False)
                 info.update(gpus=remote_gpus, revision=rev, keep_at=before)
-                self.events.put(("gpus_adjusted", json.dumps({"unit": unit, "gpus": remote_gpus, "removed": removed})))
+                adjusted = {"unit": unit, "gpus": remote_gpus, "removed": removed}
+                reply.set_result(adjusted)
+                self.events.put(("gpus_adjusted", json.dumps(adjusted)))
         except Exception as exc:
+            message = "未能确认新的显卡权限。请检查网络并重试。\n" + describe(exc)
+            reply.set_exception(RuntimeError(message))
             if not (session.stop.is_set() or self.stop_event.is_set()):
-                self.events.put(("error", "未能确认新的显卡权限。请检查网络并重试。\n" + describe(exc)))
+                self.events.put(("error", message))
         finally:
-            session.changing = False
             self.events.put(("row", unit))
 
     def reopen_check(self, unit):
@@ -741,11 +833,14 @@ class Manager:
             raise ValueError("这是过往工作目录的历史。请选择“全部”中的授权记录。")
         if not row.get("public_key") or not row.get("profile_id"):
             raise ValueError("该旧版记录未保存可复用凭据，请直接新建授权。")
+        hosts_store.workspace_config(self.config, row.get("workspace_origin"))
+        if row.get("net_mode") != "easytier" and row.get("port") != self.config["port"]:
+            raise ValueError("主机监听端口已变化，无法沿用原连接码。请恢复原端口或新建授权。")
         return row
 
     def grant(self, peer_ip, who, purpose, minutes, role, gpus="0", memory=24, cpu=8, share=False, *,
               extra_dir_ids=None, demo_seconds=0, unlimited=False, expected_peer_id=None, source=None,
-              net_mode="tailscale", lan_bind="", et_lock_device=True, et_relay=""):
+              net_mode="tailscale", lan_bind="", et_lock_device=True, et_relay="", on_live=None):
         self.reload_config()
         gateway.validate_cards(self.target, gpus)
         cfg_extras = list(self.config.get("extra_dirs") or [])
@@ -896,6 +991,7 @@ class Manager:
                     self.sessions[unit] = session
                 info.update(
                     source=source,
+                    on_live=on_live,
                     identity=identity,
                     client_private=client_private,
                     net_mode=net_mode,
@@ -925,6 +1021,7 @@ class Manager:
                         et_last_blocked="",
                     )
                 self.update(unit, who=who_clean, purpose=purpose_clean, role=role, target=self.target,
+                            workspace_origin=hosts_store.workspace_origin(self.config),
                             minutes=None if unlimited else minutes, revision=0, keep_error=False, peer=peer,
                             net_mode=net_mode, fingerprint=fingerprint, device=device, gpus=gpus,
                             memory=memory, cpu=cpu, share=bool(granted_extras), extra_dirs=granted_extras,
@@ -945,7 +1042,13 @@ class Manager:
                 if row:
                     reason = "已撤销" if (session.stop.is_set() or self.stop_event.is_set()) else (
                         "已到期" if row["expires"] is not None and time.time() >= row["expires"] - 0.5 else "已停止")
-                    self.finish(unit, reason)
+                    try:
+                        self.finish(unit, reason)
+                    except Exception as exc:
+                        session.stopped.set_exception(RuntimeError(describe(exc)))
+                        raise
+                    else:
+                        session.stopped.set_result(unit)
 
     async def bridge(self, info, bind, peer, port):
         unit = info["unit"]
@@ -959,14 +1062,17 @@ class Manager:
         async def keep_alive():
             while True:
                 await asyncio.sleep(2)
-                if info["deadline"] is not None or time.monotonic() - info["keep_at"] < 90:
+                if time.monotonic() - info["keep_at"] < 90:
+                    continue
+                # 短租期在失联宽限期内会自然到期，无需额外 SSH 心跳。
+                if info["deadline"] is not None and info["deadline"] <= info["keep_at"] + 900:
                     continue
                 rev, sent = info["revision"], time.monotonic()
                 try:
                     remote_rev, unlimited, left, _ = await asyncio.to_thread(gateway.timer_request, unit, target=self.target)
                     if rev != info["revision"] or session.changing:
                         continue
-                    if remote_rev != rev or not unlimited:
+                    if remote_rev != rev or unlimited != (info["deadline"] is None):
                         self.events.put(("error", "组机有效期与本机不一致，已停止中转。"))
                         session.stop.set()
                         return
@@ -1145,6 +1251,7 @@ class Manager:
                 await srv_to_wait.wait_closed()
 
         async def apply_backup_ts(payload):
+            reply = session.change
             added = None
             try:
                 ts_peer_ip = payload["peer_ip"]
@@ -1187,21 +1294,25 @@ class Manager:
                         code_tag=tag,
                         has_code=True,
                     )
-                self.events.put(("backup_attached", json.dumps({
+                attached = {
                     "unit": unit, "backup_mode": "tailscale", "short4": short4, "same_machine": same_m,
-                })))
+                }
+                reply.set_result(attached)
+                self.events.put(("backup_attached", json.dumps(attached)))
             except Exception as exc:
                 if added is not None:
                     ts_cfg.update(peer="", peer_id="", bind="")
                     await _detach_channel(*added)
+                message = "加绑 Tailscale 备用通道失败（原 EasyTier 通道不受影响）：" + describe(exc)
+                reply.set_exception(RuntimeError(message))
                 if not (session.stop.is_set() or self.stop_event.is_set()):
-                    self.events.put(("error", "加绑 Tailscale 备用通道失败（原 EasyTier 通道不受影响）：" + describe(exc)))
+                    self.events.put(("error", message))
             finally:
-                session.changing = False
                 self.events.put(("row", unit))
 
         async def apply_backup_et(payload, ts_actual_port):
             nonlocal et_room, backup_et_room, et_tunnel, et_fatal_stopped
+            reply = session.change
             added = None
             new_room = None
             new_tunnel = None
@@ -1248,9 +1359,11 @@ class Manager:
                     )
                 new_room = None
                 new_tunnel = None
-                self.events.put(("backup_attached", json.dumps({
+                attached = {
                     "unit": unit, "backup_mode": "easytier", "short4": short4, "same_machine": None,
-                })))
+                }
+                reply.set_result(attached)
+                self.events.put(("backup_attached", json.dumps(attached)))
             except Exception as exc:
                 if new_tunnel is not None:
                     await asyncio.to_thread(new_tunnel.stop)
@@ -1258,10 +1371,11 @@ class Manager:
                     await _detach_channel(*added)
                 if new_room is not None:
                     easytier_engine.release_room_reservation(new_room)
+                message = "加绑 EasyTier 高速通道失败（原 Tailscale 通道不受影响）：" + describe(exc)
+                reply.set_exception(RuntimeError(message))
                 if not (session.stop.is_set() or self.stop_event.is_set()):
-                    self.events.put(("error", "加绑 EasyTier 高速通道失败（原 Tailscale 通道不受影响）：" + describe(exc)))
+                    self.events.put(("error", message))
             finally:
-                session.changing = False
                 self.events.put(("row", unit))
 
         async def watch():
@@ -1297,14 +1411,15 @@ class Manager:
             )
             self.activate(info, actual)
             accepting = True
+            if info.get("on_live"):
+                info["on_live"](unit)
             et_check_at = time.monotonic() + 2.0
             et_restarts = 0
             while not (session.stop.is_set() or self.stop_event.is_set()):
                 now = time.monotonic()
-                if info["deadline"] is not None:
-                    if now >= info["deadline"]:
-                        break
-                elif now - info["keep_at"] >= 900:
+                if info["deadline"] is not None and now >= info["deadline"]:
+                    break
+                if now - info["keep_at"] >= 900:
                     self.events.put(("error", "连续 15 分钟无法确认组机状态，已停止中转。"))
                     break
                 if et_tunnel is not None and not et_fatal_stopped and now >= et_check_at:
@@ -1368,6 +1483,7 @@ class Manager:
             for t in list(running):
                 t.cancel()
             await asyncio.gather(watcher, keeper, *([changing] if changing else []), *running, return_exceptions=True)
-            session.changing = False
+            if session.changing:
+                session.change.set_exception(RuntimeError("授权已结束，操作未确认。"))
             for srv in closed_servers:
                 await srv.wait_closed()

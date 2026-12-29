@@ -146,7 +146,7 @@ def normalize_gpu_inventory(raw_inv, gpu_count: int) -> list:
                 idx = int(item.get("index"))
             except (TypeError, ValueError):
                 continue
-            if not 0 <= idx < gpu_count or idx in seen:
+            if idx < 0 or idx in seen or (len(raw_inv) != gpu_count and idx >= gpu_count):
                 continue
             seen.add(idx)
             name = str(item.get("name") or "").strip()[:80]
@@ -159,9 +159,37 @@ def normalize_gpu_inventory(raw_inv, gpu_count: int) -> list:
     return inv
 
 
-def normalize_enabled_gpus(raw_enabled, gpu_count: int) -> list:
+def gpu_indices(gpu_count, inventory):
+    # 完整探测结果使用设备次编号；手工配置和不完整的旧清单沿用连续编号。
+    if inventory and len(inventory) == gpu_count:
+        return sorted(int(g["index"]) for g in inventory)
+    return list(range(gpu_count))
+
+
+def refreshed_gpu_pool(previous, gpu_count, inventory):
+    if not gpu_count:
+        raise ValueError("未探测到显卡，请检查 nvidia-smi 和驱动。")
+    ids = gpu_indices(gpu_count, inventory)
+    if (not 1 <= gpu_count <= 16 or len(inventory) != gpu_count or
+            len(set(ids)) != gpu_count or min(ids) < 0):
+        raise ValueError("显卡清单无效，请核实显卡编号及数量（1-16 张）。")
+    if not previous:
+        return ids
+    old = gpu_indices(previous["gpu_count"], previous.get("gpu_inventory"))
+    enabled = previous["enabled_gpus"]
+    if enabled == old:
+        return ids
+    # 机主设置了专用卡池时，只保留仍然存在的已开放设备。
+    kept = [i for i in enabled if i in ids]
+    if not kept:
+        raise ValueError("原共享卡池中的显卡均未探测到，已保留原配置。请在主机管理中重新选择卡池。")
+    return kept
+
+
+def normalize_enabled_gpus(raw_enabled, gpu_count: int, inventory=None) -> list:
+    available = gpu_indices(gpu_count, inventory)
     if raw_enabled is None or raw_enabled == "":
-        return list(range(gpu_count))
+        return available
     if isinstance(raw_enabled, str):
         parts = [p.strip() for p in raw_enabled.split(",") if p.strip()]
     elif isinstance(raw_enabled, (list, tuple)):
@@ -174,8 +202,8 @@ def normalize_enabled_gpus(raw_enabled, gpu_count: int) -> list:
             idx = int(p)
         except (TypeError, ValueError) as exc:
             raise ValueError("可共享卡池必须为显卡数字索引。") from exc
-        if not 0 <= idx < gpu_count:
-            raise ValueError(f"显卡编号 {idx} 超出该主机显卡数量范围（0-{gpu_count - 1}）。")
+        if idx not in available:
+            raise ValueError(f"显卡编号 {idx} 不在该主机的显卡清单中（{available}）。")
         out.append(idx)
     out = sorted(set(out))
     if not out:
@@ -318,6 +346,21 @@ def is_local_host(host_cfg: dict) -> bool:
     return isinstance(host_cfg, dict) and str(host_cfg.get("transport") or "ssh").strip().lower() == "local"
 
 
+def workspace_origin(cfg: dict) -> dict:
+    """记录授权创建时的主机与目录，保留相对 SSH 配置路径，支持便携迁移。"""
+    return {k: cfg[k] for k in ("transport", "ssh_host", "ssh_config", "user", "home", "workspace_root")}
+
+
+def workspace_config(cfg: dict, origin: dict) -> dict:
+    if not origin:
+        return cfg
+    # 同一主机上可以更换新授权的工作根目录，旧授权仍按原路径核对。
+    original = dict(cfg, workspace_root=origin["workspace_root"])
+    if workspace_origin(original) != origin:
+        raise ValueError("当前连接配置与授权原主机不符，请恢复原主机配置后再操作。")
+    return original
+
+
 def normalize_host(raw: dict) -> dict:
     if not isinstance(raw, dict):
         raise ValueError("主机配置格式无效。")
@@ -367,7 +410,7 @@ def normalize_host(raw: dict) -> dict:
         raise ValueError("显卡型号包含非法字符。")
 
     gpu_inventory = normalize_gpu_inventory(raw.get("gpu_inventory"), gpu_count)
-    enabled_gpus = normalize_enabled_gpus(raw.get("enabled_gpus"), gpu_count)
+    enabled_gpus = normalize_enabled_gpus(raw.get("enabled_gpus"), gpu_count, gpu_inventory)
 
     label = str(raw.get("label") or "").strip()[:64]
     if not label:
@@ -485,7 +528,7 @@ def save_hosts(hosts_map: dict) -> dict:
     payload = {"version": 1, "hosts": list(normalized.values())}
     try:
         tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        os.replace(tmp, path)
+        platform_compat.replace_file(tmp, path)
     finally:
         tmp.unlink(missing_ok=True)
     return normalized
@@ -560,7 +603,7 @@ def upsert_portable_ssh_entry(alias: str, hostname: str, port: int = 22, user: s
     tmp = cfg.with_name(cfg.name + f".{secrets.token_hex(4)}.tmp")
     try:
         tmp.write_text(nxt, encoding="utf-8")
-        os.replace(tmp, cfg)
+        platform_compat.replace_file(tmp, cfg)
     finally:
         tmp.unlink(missing_ok=True)
     return "@data/ssh_config"

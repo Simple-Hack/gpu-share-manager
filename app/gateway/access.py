@@ -35,11 +35,12 @@ def target_config(target):
 def validate_cards(target, gpus):
     cfg = target_config(target)
     count = int(cfg["gpu_count"])
-    enabled = set(int(i) for i in cfg.get("enabled_gpus", range(count)))
+    available = hosts_store.gpu_indices(count, cfg.get("gpu_inventory"))
+    enabled = set(int(i) for i in cfg.get("enabled_gpus", available))
     if not isinstance(gpus, str) or not re.fullmatch(r"\d+(,\d+)*", gpus):
         raise ValueError("请至少选择一张有效显卡。")
     nums = [int(c) for c in gpus.split(",")]
-    if nums != sorted(set(nums)) or nums[0] < 0 or nums[-1] >= count:
+    if nums != sorted(set(nums)) or not set(nums).issubset(available):
         raise ValueError("显卡编号重复或超出目标范围。")
     if any(n not in enabled for n in nums):
         raise ValueError("所选显卡包含未开放共享的卡，请检查「主机管理」中的卡池设置。")
@@ -53,9 +54,9 @@ def owner_args(target):
     return hosts_store.ssh_owner_args(cfg)
 
 
-def owner_python_cmd(target, extra_args=None):
+def owner_python_cmd(target, extra_args=None, *, host_cfg=None):
     """Return (argv, env) to run Python -IB - either locally (Linux local host) or via SSH."""
-    cfg = target_config(target)
+    cfg = host_cfg if host_cfg is not None else target_config(target)
     extra = [str(a) for a in (extra_args or [])]
     if hosts_store.is_local_host(cfg):
         if platform_compat.IS_WINDOWS:
@@ -174,7 +175,8 @@ def timer_request(unit, revision=None, seconds=None, *, gpus=None, target):
         request = ["keep"]
     script = b"""
 import os, sys, socket
-path = os.path.join(os.environ["XDG_RUNTIME_DIR"], sys.argv[1], "timer.sock")
+runtime_dir = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+path = os.path.join(runtime_dir, sys.argv[1], "timer.sock")
 with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as client:
     client.settimeout(6)
     client.connect(path)
