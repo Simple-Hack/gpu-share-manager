@@ -68,6 +68,19 @@ public static class InstallerProgram {
         }
     }
 
+    static void UpdateUninstallVersionIfMatching(string fullDir) {
+        string target = NormalizePathEntry(fullDir);
+        try {
+            using (RegistryKey key = Registry.CurrentUser.OpenSubKey(UninstallRegPath, true)) {
+                if (key == null) return;
+                string loc = key.GetValue("InstallLocation", "") as string ?? "";
+                if (!string.IsNullOrEmpty(loc) && string.Equals(NormalizePathEntry(loc), target, StringComparison.OrdinalIgnoreCase)) {
+                    key.SetValue("DisplayVersion", AppVersion, RegistryValueKind.String);
+                }
+            }
+        } catch { }
+    }
+
     static void RegisterUninstallEntry(string fullDir, string exePath, string uninstallExePath) {
         try {
             using (RegistryKey key = Registry.CurrentUser.CreateSubKey(UninstallRegPath)) {
@@ -306,13 +319,116 @@ public static class InstallerProgram {
             string dir = string.IsNullOrWhiteSpace(presetDir) ? PickDefaultDir() : presetDir;
             try {
                 // Wait briefly in case parent app is exiting during upgrade
-                for (int t = 0; t < 20 && IsTargetRunning(dir); t++) Thread.Sleep(250);
+                for (int t = 0; t < 40 && IsTargetRunning(dir); t++) Thread.Sleep(250);
                 RunInstallCore(dir, !noShortcuts, !noShortcuts, !noPath, !noReg, (p, m) => { });
+                if (upgradeMode) UpdateUninstallVersionIfMatching(Path.GetFullPath(dir));
                 return 0;
             } catch (Exception ex) {
                 Console.Error.WriteLine(ex.Message);
                 return 1;
             }
+        }
+
+        // Seamless direct in-place upgrade mode (launched automatically by in-app updater via --upgrade "<dir>")
+        if (upgradeMode && !string.IsNullOrWhiteSpace(presetDir)) {
+            string upDir = Path.GetFullPath(presetDir.Trim());
+            var upApp = new Application();
+            var upWin = new Window {
+                Title = "正在更新 " + AppTitle,
+                Width = 440,
+                SizeToContent = SizeToContent.Height,
+                ResizeMode = ResizeMode.NoResize,
+                WindowStartupLocation = WindowStartupLocation.CenterScreen,
+                Background = Hex("#F5F7FB"),
+                Foreground = Hex("#162033"),
+                FontFamily = new FontFamily("Segoe UI, Microsoft YaHei UI"),
+                FontSize = 13.5,
+            };
+            var upRoot = new StackPanel { Margin = new Thickness(24, 20, 24, 20) };
+            upRoot.Children.Add(new TextBlock {
+                Text = "正在原地更新 " + AppTitle + "  →  v" + AppVersion,
+                FontSize = 16, FontWeight = FontWeights.SemiBold
+            });
+            upRoot.Children.Add(new TextBlock {
+                Text = "按原目录直接替换程序文件，自动保留 data\\ 配置与历史：\n" + upDir,
+                Foreground = Hex("#5B6A82"), FontSize = 12, TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 6, 0, 14)
+            });
+            var upBar = new ProgressBar { Height = 8, Minimum = 0, Maximum = 100, Value = 5, Margin = new Thickness(0, 0, 0, 8) };
+            var upStatus = new TextBlock {
+                Text = "正在等待旧版程序退出…",
+                Foreground = Hex("#2672E4"), FontSize = 12.5, TextWrapping = TextWrapping.Wrap
+            };
+            var upBtns = new StackPanel {
+                Orientation = Orientation.Horizontal,
+                HorizontalAlignment = HorizontalAlignment.Right,
+                Margin = new Thickness(0, 14, 0, 0),
+                Visibility = Visibility.Collapsed
+            };
+            var upClose = new Button { Content = "关闭", MinWidth = 76, Height = 32, Margin = new Thickness(0, 0, 8, 0), Cursor = System.Windows.Input.Cursors.Hand };
+            var upRetry = new Button {
+                Content = "重试更新", MinWidth = 96, Height = 32, Padding = new Thickness(14, 0, 14, 0),
+                Background = Hex("#2672E4"), Foreground = Brushes.White, BorderBrush = Hex("#1D5EC2"),
+                FontWeight = FontWeights.SemiBold, Cursor = System.Windows.Input.Cursors.Hand
+            };
+            upBtns.Children.Add(upClose);
+            upBtns.Children.Add(upRetry);
+            upRoot.Children.Add(upBar);
+            upRoot.Children.Add(upStatus);
+            upRoot.Children.Add(upBtns);
+            upWin.Content = upRoot;
+
+            bool upBusy = false;
+            upWin.Closing += (s, e) => { if (upBusy) e.Cancel = true; };
+            upClose.Click += (s, e) => { if (!upBusy) upWin.Close(); };
+
+            Action startDirectUpgrade = () => {
+                if (upBusy) return;
+                upBusy = true;
+                upBtns.Visibility = Visibility.Collapsed;
+                upBar.Value = 5;
+                upStatus.Foreground = Hex("#2672E4");
+                upStatus.Text = "正在等待旧版程序退出…";
+                var t = new Thread(() => {
+                    try {
+                        for (int i = 0; i < 40 && IsTargetRunning(upDir); i++) Thread.Sleep(250);
+                        RunInstallCore(upDir, false, false, false, false, (pct, msg) => {
+                            upWin.Dispatcher.BeginInvoke(new Action(() => {
+                                upBar.Value = pct;
+                                upStatus.Text = msg;
+                            }));
+                        });
+                        UpdateUninstallVersionIfMatching(upDir);
+                        upWin.Dispatcher.BeginInvoke(new Action(() => {
+                            upBar.Value = 100;
+                            upStatus.Foreground = Hex("#156B3D");
+                            upStatus.Text = "更新完成，正在重新启动 " + AppTitle + " v" + AppVersion + "…";
+                            upBusy = false;
+                            try {
+                                Process.Start(new ProcessStartInfo(Path.Combine(upDir, ExeName)) {
+                                    WorkingDirectory = upDir,
+                                    UseShellExecute = true
+                                });
+                            } catch { }
+                            upWin.Close();
+                        }));
+                    } catch (Exception ex) {
+                        upWin.Dispatcher.BeginInvoke(new Action(() => {
+                            upBusy = false;
+                            upStatus.Foreground = Hex("#C62828");
+                            upStatus.Text = "原地更新失败：" + ex.Message;
+                            upBtns.Visibility = Visibility.Visible;
+                        }));
+                    }
+                });
+                t.IsBackground = true;
+                t.Start();
+            };
+
+            upRetry.Click += (s, e) => startDirectUpgrade();
+            upWin.Loaded += (s, e) => startDirectUpgrade();
+            upApp.Run(upWin);
+            return 0;
         }
 
         var app = new Application();
@@ -395,10 +511,15 @@ public static class InstallerProgram {
         pathDock.Children.Add(tbDir);
         cStack.Children.Add(pathDock);
 
-        var cbDesk = new CheckBox { Content = "创建桌面快捷方式（推荐：从桌面直接打开，不弄乱桌面）", IsChecked = !noShortcuts, Margin = new Thickness(0, 12, 0, 6) };
-        var cbStart = new CheckBox { Content = "创建开始菜单快捷方式（含卸载入口）", IsChecked = !noShortcuts, Margin = new Thickness(0, 0, 0, 6) };
-        var cbPath = new CheckBox { Content = "将 gpu-share 命令加入当前用户 PATH（推荐：任意终端直接可用，卸载时自动移除）", IsChecked = !noPath, Margin = new Thickness(0, 0, 0, 6) };
-        var cbLaunch = new CheckBox { Content = "安装完成后立即启动 " + AppTitle, IsChecked = true };
+        Func<string, bool, Thickness, CheckBox> mkCheck = (text, chk, margin) => new CheckBox {
+            Content = new TextBlock { Text = text, TextWrapping = TextWrapping.Wrap },
+            IsChecked = chk,
+            Margin = margin
+        };
+        var cbDesk = mkCheck("创建桌面快捷方式（推荐：从桌面直接打开）", !noShortcuts, new Thickness(0, 12, 0, 6));
+        var cbStart = mkCheck("创建开始菜单快捷方式（含卸载入口）", !noShortcuts, new Thickness(0, 0, 0, 6));
+        var cbPath = mkCheck("将 gpu-share 加入当前用户 PATH（任意终端可用，卸载自动移除）", !noPath, new Thickness(0, 0, 0, 6));
+        var cbLaunch = mkCheck("安装完成后立即启动 " + AppTitle, true, new Thickness(0));
         cStack.Children.Add(cbDesk);
         cStack.Children.Add(cbStart);
         cStack.Children.Add(cbPath);
