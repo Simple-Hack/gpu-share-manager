@@ -16,7 +16,7 @@ using Microsoft.Win32;
 public static class UninstallerProgram {
     public const string AppTitle = "GPU 共享管理器";
     public const string ExeName = "GPU 共享管理器.exe";
-    public const string AppVersion = "1.0.0";
+    public const string AppVersion = "1.1.0";
     const string UninstallRegPath = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\GPUShareManager";
 
     [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Auto)]
@@ -148,6 +148,34 @@ public static class UninstallerProgram {
                     key.SetValue("Path", string.Join(";", kept), kind);
                 }
                 BroadcastEnvironmentChange();
+                return true;
+            }
+        } catch {
+            return false;
+        }
+    }
+
+    static bool RemoveAutostartRegIfMatching(string fullDir) {
+        string rootWithSep = NormalizePathEntry(fullDir) + "\\";
+        try {
+            using (RegistryKey key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run", true)) {
+                if (key == null) return false;
+                string raw = key.GetValue("GPUShareManager", null) as string;
+                if (string.IsNullOrWhiteSpace(raw)) return false;
+                string s = raw.Trim();
+                string exe = s;
+                if (s[0] == '"') {
+                    int end = s.IndexOf('"', 1);
+                    if (end > 1) exe = s.Substring(1, end - 1);
+                } else {
+                    int sp = s.IndexOf(' ');
+                    if (sp > 0) exe = s.Substring(0, sp);
+                }
+                string normExe = NormalizePathEntry(exe);
+                if (!normExe.StartsWith(rootWithSep, StringComparison.OrdinalIgnoreCase)) {
+                    return false;
+                }
+                key.DeleteValue("GPUShareManager", false);
                 return true;
             }
         } catch {
@@ -301,7 +329,8 @@ public static class UninstallerProgram {
         progress(45, "正在清理桌面与开始菜单快捷方式…");
         result.ShortcutsRemoved = RemoveMatchingShortcuts(fullDir);
 
-        progress(55, "正在清理系统应用卸载注册项…");
+        progress(55, "正在清理系统应用卸载与自启注册项…");
+        RemoveAutostartRegIfMatching(fullDir);
         result.RegRemoved = RemoveUninstallRegIfMatching(fullDir);
 
         progress(68, "正在删除程序文件与内置 Python 运行时…");

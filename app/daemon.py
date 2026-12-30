@@ -124,6 +124,7 @@ class LocalDaemonServer:
         self.httpd = None
         self._lock_fp = None
         self._shutdown_event = threading.Event()
+        self._preserve_on_stop = False
 
     def _valid_host(self, host_header: str) -> bool:
         allowed = {f"127.0.0.1:{self.port}", f"localhost:{self.port}"}
@@ -258,6 +259,8 @@ class LocalDaemonServer:
                         self._send_json(200, daemon.core.files_list())
                     elif route == "/api/update":
                         self._send_json(200, daemon.core.check_update())
+                    elif route == "/api/settings":
+                        self._send_json(200, daemon.core.get_settings())
                     else:
                         self._send_json(404, {"error": "未知接口：" + route})
                 except Exception as exc:
@@ -280,8 +283,21 @@ class LocalDaemonServer:
                         self._send_json(200, {"ok": True})
                         threading.Thread(target=daemon.request_stop, daemon=True).start()
                         return
+                    elif route == "/api/settings":
+                        res = daemon.core.update_settings(body)
                     elif route == "/api/peers/alias":
-                        res = daemon.core.set_device_alias(body.get("peer_id", ""), body.get("alias", ""))
+                        res = daemon.core.set_device_alias(
+                            body.get("peer_id", ""), body.get("alias", ""), unit=body.get("unit", ""),
+                        )
+                    elif route == "/api/leases/rename":
+                        res = daemon.core.rename_lease(
+                            body.get("unit", ""), body.get("who", ""), body.get("purpose", ""),
+                        )
+                    elif route == "/api/hosts/dirs":
+                        res = daemon.core.list_remote_dirs(
+                            body.get("ssh_host", ""), body.get("prefix", "/"),
+                            body.get("ssh_config", ""), transport=body.get("transport", "ssh"),
+                        )
                     elif route == "/api/easytier/config":
                         res = daemon.core.easytier_set_config(
                             custom_relay=body.get("custom_relay"),
@@ -423,7 +439,7 @@ class LocalDaemonServer:
                 pass
             self.httpd = None
         try:
-            self.core.shutdown()
+            self.core.shutdown(preserve_for_resume=self._preserve_on_stop)
         finally:
             try:
                 sf = daemon_state_file()
@@ -448,6 +464,11 @@ class LocalDaemonServer:
         print(f"本地管理页: {url}", flush=True)
 
         def _on_signal(signum, frame):
+            if signum == signal.SIGTERM:
+                try:
+                    self._preserve_on_stop = bool(hosts_store.load_settings().get("auto_resume", False))
+                except Exception:
+                    self._preserve_on_stop = False
             self.request_stop()
 
         for sig in (signal.SIGINT, signal.SIGTERM):

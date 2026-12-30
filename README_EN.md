@@ -27,7 +27,7 @@ A **zero-root, cross-platform (Windows ↔ Linux) tool** for safely lending Linu
 
 ## Installation
 
-**Windows** (download [GPUShareManager-Setup-v1.0.0.exe](https://github.com/paperlark/gpu-share-manager/releases/latest/download/GPUShareManager-Setup-v1.0.0.exe), or run in PowerShell):
+**Windows** (download [GPUShareManager-Setup-v1.1.0.exe](https://github.com/paperlark/gpu-share-manager/releases/latest/download/GPUShareManager-Setup-v1.1.0.exe), or run in PowerShell):
 
 ```powershell
 irm https://raw.githubusercontent.com/paperlark/gpu-share-manager/main/install.ps1 | iex
@@ -58,7 +58,9 @@ Uses built-in **EasyTier networking** by default—**no account or third-party V
 1. **Add GPU host**: On a Linux GPU host click **Add Local Linux GPU Host** (`gpu-share host add-local`); on a relay machine click **One-Click SSH Scan** (`gpu-share host scan`).
 2. **Grant & share code**: Click **New Grant**, pick GPUs and duration, and send the auto-copied encrypted code.
 
-> **Live controls**: Add/remove GPUs on the fly, extend duration, attach a live **EasyTier ↔ Tailscale** backup channel without interrupting running jobs (~6s auto-failover), toggle single-device lock, monitor GPUs live on both sides, and purge directories per disk.
+> **Live controls**: Add or remove GPUs, extend leases, toggle the device lock, and clean up individual disks. Attach an EasyTier or Tailscale backup channel without interrupting running jobs. Failover takes about six seconds.
+
+**GPU monitoring** runs every 30 seconds while the desktop app or daemon is running, even with the app in the tray or the browser closed. View 7 or 30 days of local history in `data/monitor/`. Hover for per-GPU readings or expand gaps to see their actual duration. For borrowed GPUs, recording starts after the first successful GPU and disk check or live monitor reading.
 
 ---
 
@@ -136,9 +138,9 @@ gpu-share monitor --link gpu-mygpu                 # Monitor assigned GPUs & dis
   ```bash
   curl -fsSL https://raw.githubusercontent.com/paperlark/gpu-share-manager/main/install.sh | bash -s -- --dir ~/gpu-share
   ```
-- **Linux offline tarball** (download `gpu-share-manager-linux-v1.0.0.tar.gz` & `SHA256SUMS.txt` from [Releases](https://github.com/paperlark/gpu-share-manager/releases/latest); upgrades preserve `data/`):
+- **Linux offline tarball** (download `gpu-share-manager-linux-v1.1.0.tar.gz` & `SHA256SUMS.txt` from [Releases](https://github.com/paperlark/gpu-share-manager/releases/latest); upgrades preserve `data/`):
   ```bash
-  tar -xzf gpu-share-manager-linux-v1.0.0.tar.gz && cd gpu-share-manager-linux-v1.0.0 && ./install.sh
+  tar -xzf gpu-share-manager-linux-v1.1.0.tar.gz && cd gpu-share-manager-linux-v1.1.0 && ./install.sh
   ```
 
 ### Architecture
@@ -175,7 +177,7 @@ Linux GPU Host (zero root, system sshd untouched)
 Requires only built-in Windows 10/11 `.NET Framework 4.x` (`csc.exe`) and Python 3:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File installer\build_setup.ps1 -Version 1.0.0
+powershell -ExecutionPolicy Bypass -File installer\build_setup.ps1 -Version 1.1.0
 ```
 
 </details>

@@ -3,6 +3,7 @@ import asyncio
 import base64
 from concurrent.futures import Future
 from contextlib import contextmanager
+from functools import partial
 import hashlib
 import importlib.util
 import ipaddress
@@ -300,6 +301,7 @@ class Manager:
         self.events = queue.Queue()
         self.guard = threading.RLock()
         self.stop_event = threading.Event()
+        self.preserve_on_stop = False
         self.workers = 0
         self.delete_after = set()
         self.sessions = {}
@@ -342,9 +344,25 @@ class Manager:
                 threading.Thread(target=self.loop.run_forever, daemon=True).start()
             return self.loop
 
-    def shutdown(self):
+    _resume_retry_delays = (0, 5, 10, 15)
+
+    def shutdown(self, preserve_for_resume=False):
+        if preserve_for_resume:
+            with self.guard:
+                self.preserve_on_stop = True
+                changed = False
+                rows = self.rows.copy()
+                for unit, row in rows.items():
+                    if row.get("state") == "使用中" and unit in self.sessions:
+                        sess = self.sessions[unit]
+                        if not sess.stop.is_set():
+                            rows[unit] = dict(row, state="待核实", resume_on_start=True)
+                            changed = True
+                if changed:
+                    self.save(rows)
         self.stop_event.set()
-        while self.busy:
+        deadline = time.monotonic() + (4.5 if preserve_for_resume else 60.0)
+        while self.busy and time.monotonic() < deadline:
             time.sleep(.1)
         if self.loop is not None:
             self.loop.call_soon_threadsafe(self.loop.stop)
@@ -364,6 +382,71 @@ class Manager:
             rows[validate_unit(unit)] = dict(rows.get(unit, {}), **fields)
             self.save(rows)
             self.events.put(("row", unit))
+
+    def rename_lease(self, unit, who, purpose):
+        unit = validate_unit(unit)
+        who_clean = str(who or "").strip()
+        purpose_clean = str(purpose or "").strip()
+        if not who_clean or len(who_clean) > 32:
+            raise ValueError("使用人 / 备注不能为空，且不能超过 32 个字符。")
+        if len(purpose_clean) > 100:
+            raise ValueError("用途说明不能超过 100 个字符。")
+        with self.guard:
+            row = self.rows.get(unit)
+            if not row:
+                raise ValueError("找不到该授权记录。")
+            if row.get("archived"):
+                raise ValueError("归档历史目录记录不支持修改。")
+            if not purpose_clean:
+                purpose_clean = "自用" if row.get("role") == "自用" else "共享使用"
+            rows = self.rows.copy()
+            rows[unit] = dict(row, who=who_clean, purpose=purpose_clean)
+            self.save(rows)
+            self.events.put(("row", unit))
+        return {"unit": unit, "who": who_clean, "purpose": purpose_clean}
+
+    def sync_device_alias(self, peer_id, old_alias, new_alias):
+        pid = str(peer_id or "").strip()
+        if not pid:
+            return
+        old_a = str(old_alias or "").strip()
+        new_a = str(new_alias or "").strip()
+
+        def _strip_old(dev_str):
+            s = str(dev_str or "").strip()
+            if old_a and s.startswith(old_a + " (") and s.endswith(")"):
+                inner = s[len(old_a) + 2 : -1].strip()
+                if inner:
+                    return inner
+            return s
+
+        def _apply(base_str):
+            b = str(base_str or "").strip()
+            if not new_a:
+                return b
+            if not b or is_generic_peer_host(b) or new_a.lower() == b.lower():
+                return new_a
+            return f"{new_a} ({b})"
+
+        with self.guard:
+            changed = False
+            rows = self.rows.copy()
+            for u, r in list(rows.items()):
+                upd = None
+                if str(r.get("peer_id") or "") == pid:
+                    base = str(r.get("device_base") or "").strip() or _strip_old(r.get("device"))
+                    new_dev = _apply(base)
+                    upd = dict(r, device_base=base, device=new_dev)
+                if str(r.get("ts_backup_peer_id") or "") == pid:
+                    src_r = upd if upd is not None else r
+                    bbase = str(src_r.get("ts_backup_device_base") or "").strip() or _strip_old(src_r.get("ts_backup_device"))
+                    new_bdev = _apply(bbase)
+                    upd = dict(src_r, ts_backup_device_base=bbase, ts_backup_device=new_bdev)
+                if upd is not None:
+                    rows[u] = upd
+                    changed = True
+            if changed:
+                self.save(rows)
 
     def snapshot(self):
         with self.guard:
@@ -601,13 +684,20 @@ class Manager:
             if source:
                 old = rows[source].copy()
                 for field in ("profile_id", "sealed_profile", "sealed_code", "sealed_et_room", "has_code",
-                              "public_key", "peer_id", "relay_ip", "reused"):
+                              "public_key", "peer_id", "relay_ip", "reused", "resume_on_start"):
                     old.pop(field, None)
                 old["archived"] = True
                 rows[source] = old
-            rows[unit] = dict(rows[unit], state="使用中", port=port, archived=False, **info.get("identity", {}))
+            rows[unit] = dict(
+                rows[unit],
+                state="使用中",
+                port=port,
+                archived=False,
+                resume_on_start=not bool(info.get("demo")),
+                **info.get("identity", {}),
+            )
             self.save(rows)
-            self.events.put(("live", unit))
+            self.events.put(("resumed" if info.get("auto_resumed") else "live", unit))
 
     def archive_event(self, unit, result):
         with self.guard:
@@ -665,7 +755,7 @@ class Manager:
             self.archive_event(unit, result)
             if not result["closed"]:
                 raise RuntimeError("组机仍未确认服务停止。")
-            self.update(unit, state=state, ended=time.time())
+            self.update(unit, state=state, ended=time.time(), resume_on_start=False)
             stopped = True
             if not self.rows[unit].get("profile_id"):
                 self.package(unit).unlink(missing_ok=True)
@@ -682,15 +772,172 @@ class Manager:
         finally:
             self.delete_after.discard(unit)
 
-    def recover(self):
-        """A previous UI disappeared. Never restart a listener automatically."""
-        for unit, row in self.snapshot().items():
-            if row["state"] == "待核实":
+    def _can_auto_resume(self, row):
+        if not row or not row.get("resume_on_start"):
+            return False
+        if row.get("archived"):
+            return False
+        if not row.get("public_key") or not row.get("profile_id"):
+            return False
+        exp = row.get("expires")
+        if exp is not None and exp <= time.time() + 60:
+            return False
+        try:
+            hosts_store.workspace_config(self.config, row.get("workspace_origin"))
+        except Exception:
+            return False
+        if row.get("net_mode") != "easytier" and row.get("port") != self.config.get("port"):
+            return False
+        return True
+
+    def _resume_many(self, items):
+        wait_until = time.monotonic() + 5.0
+        while self.pending and not self.stop_event.is_set() and time.monotonic() < wait_until:
+            time.sleep(0.05)
+        for source_unit, orig in items:
+            if self.stop_event.is_set():
+                return
+            orig_exp = orig.get("expires")
+            if orig_exp is None:
+                unlimited = True
+                minutes = 0
+            else:
+                rem = orig_exp - time.time()
+                if rem < 60:
+                    continue
+                unlimited = False
+                minutes = max(1, min(525600, int(round(rem / 60.0))))
+            self.reload_config()
+            cfg_extra_ids = {e["id"] for e in (self.config.get("extra_dirs") or [])}
+            extra_ids = [
+                ed["id"] for ed in hosts_store.resolve_row_extra_dirs(orig, self.config)
+                if ed.get("id") in cfg_extra_ids
+            ]
+            net_mode = (orig.get("net_mode") or "tailscale").lower()
+            peer_ip = orig.get("peer") or ""
+            lan_bind = orig.get("relay_ip") or ""
+            expected_peer_id = orig.get("peer_id") if net_mode == "tailscale" else None
+            et_lock_device = bool(orig.get("et_lock_device", True))
+            who = orig.get("who") or ""
+            purpose = orig.get("purpose") or ""
+            role = orig.get("role") if orig.get("role") in ("自用", "外借") else "外借"
+            gpus = str(orig.get("gpus") or "0")
+            try:
+                memory = int(orig.get("memory", 24))
+                cpu = int(orig.get("cpu", 8))
+            except (TypeError, ValueError):
+                memory, cpu = 24, 8
+
+            last_err = None
+            resumed_unit = None
+            delays = tuple(self._resume_retry_delays) or (0,)
+            for delay in delays:
+                if delay > 0 and self.stop_event.wait(delay):
+                    return
+                if self.stop_event.is_set():
+                    return
+                live_ev = threading.Event()
+                live_holder = []
+
+                def _on_live(u, ev=live_ev, holder=live_holder):
+                    holder.append(u)
+                    ev.set()
+
                 try:
-                    self.finish(unit, "已到期" if row["expires"] is not None and time.time() >= row["expires"] else "已撤销")
+                    fut = self.run_task(
+                        partial(
+                            self.grant,
+                            unlimited=unlimited,
+                            expected_peer_id=expected_peer_id,
+                            source=source_unit,
+                            extra_dir_ids=extra_ids,
+                            net_mode=net_mode,
+                            lan_bind=lan_bind,
+                            et_lock_device=et_lock_device,
+                            on_live=_on_live,
+                            auto_resumed=True,
+                        ),
+                        peer_ip, who, purpose, minutes, role, gpus, memory, cpu,
+                    )
+                except Exception as exc:
+                    last_err = describe(exc)
+                    continue
+
+                deadline = time.monotonic() + 60.0
+                while not live_ev.is_set() and not fut.done() and not self.stop_event.is_set():
+                    if time.monotonic() >= deadline:
+                        break
+                    live_ev.wait(0.2)
+                if live_ev.is_set() and live_holder:
+                    resumed_unit = live_holder[0]
+                    break
+                if fut.done():
+                    try:
+                        fut.result()
+                    except Exception as exc:
+                        last_err = describe(exc)
+                    else:
+                        last_err = "授权启动后立即结束。"
+                else:
+                    last_err = "等待授权恢复超时。"
+                    break
+
+            if resumed_unit:
+                if orig.get("backup_mode") == "tailscale" and orig.get("ts_backup_peer"):
+                    try:
+                        bfut = self.attach_backup(
+                            resumed_unit,
+                            backup_kind="tailscale",
+                            peer_ip=str(orig["ts_backup_peer"]),
+                        )
+                        bfut.result(timeout=20)
+                    except Exception as exc:
+                        self.events.put((
+                            "warn",
+                            f"{who} 已恢复 EasyTier 主通道，但自动恢复 Tailscale 备用通道失败：{describe(exc)}",
+                        ))
+            elif last_err and not self.stop_event.is_set():
+                self.events.put(("error", f"自动恢复 {who or source_unit} 失败：{last_err}"))
+
+    def recover(self):
+        """Reconcile interrupted leases; auto-resume unexpired ones only when explicitly enabled."""
+        auto_resume = bool(hosts_store.load_settings().get("auto_resume", False))
+        to_resume = []
+        for unit, row in self.snapshot().items():
+            if row["state"] != "待核实":
+                continue
+            orig = dict(row)
+            want_resume = auto_resume and self._can_auto_resume(orig)
+            reason = "已到期" if row["expires"] is not None and time.time() >= row["expires"] else "已撤销"
+            if not want_resume:
+                try:
+                    self.finish(unit, reason)
                 except Exception as exc:
                     # 一条授权未能收回时，其余记录仍需核实。
                     self.events.put(("error", f"{unit} · {describe(exc)}"))
+                continue
+
+            finished = False
+            last_exc = None
+            delays = tuple(self._resume_retry_delays) or (0,)
+            for delay in delays:
+                if delay > 0 and self.stop_event.wait(delay):
+                    return
+                try:
+                    self.finish(unit, reason)
+                    finished = True
+                    break
+                except Exception as exc:
+                    last_exc = exc
+            if finished:
+                to_resume.append((unit, orig))
+            elif last_exc is not None:
+                if unit in self.rows and self.rows[unit].get("state") == "待核实":
+                    self.update(unit, resume_on_start=True)
+                self.events.put(("error", f"{unit} · 自动恢复前核实失败：{describe(last_exc)}"))
+
+        if to_resume and not self.stop_event.is_set():
+            threading.Thread(target=self._resume_many, args=(to_resume,), daemon=True).start()
 
     def run_task(self, fn, *args, completion=None):
         # 仅本次调用持有该回执，桌面端仍然接收原有事件。
@@ -728,11 +975,12 @@ class Manager:
                 if delete:
                     self.delete_after.add(unit)
                 session.stop.set()
-                self.update(unit, state="收回中")
+                self.update(unit, state="收回中", resume_on_start=False)
                 return session.stopped
             elif not self.pending and self.rows[unit]["state"] == "待核实":
                 if delete:
                     self.delete_after.add(unit)
+                self.update(unit, resume_on_start=False)
                 return self.run_task(self.finish, unit, "已撤销")
             else:
                 raise ValueError("记录状态已变化，请重新选择。")
@@ -840,7 +1088,8 @@ class Manager:
 
     def grant(self, peer_ip, who, purpose, minutes, role, gpus="0", memory=24, cpu=8, share=False, *,
               extra_dir_ids=None, demo_seconds=0, unlimited=False, expected_peer_id=None, source=None,
-              net_mode="tailscale", lan_bind="", et_lock_device=True, et_relay="", on_live=None):
+              net_mode="tailscale", lan_bind="", et_lock_device=True, et_relay="", on_live=None,
+              auto_resumed=False):
         self.reload_config()
         gateway.validate_cards(self.target, gpus)
         cfg_extras = list(self.config.get("extra_dirs") or [])
@@ -996,6 +1245,8 @@ class Manager:
                     client_private=client_private,
                     net_mode=net_mode,
                     et_room=et_room,
+                    demo=bool(demo_seconds),
+                    auto_resumed=bool(auto_resumed),
                 )
                 created = time.time()
                 expires = None if unlimited else created + (info["deadline"] - time.monotonic())
@@ -1040,15 +1291,21 @@ class Manager:
                     self.sessions.pop(unit, None)
                 row = self.snapshot().get(unit)
                 if row:
-                    reason = "已撤销" if (session.stop.is_set() or self.stop_event.is_set()) else (
-                        "已到期" if row["expires"] is not None and time.time() >= row["expires"] - 0.5 else "已停止")
-                    try:
-                        self.finish(unit, reason)
-                    except Exception as exc:
-                        session.stopped.set_exception(RuntimeError(describe(exc)))
-                        raise
+                    if self.preserve_on_stop and not session.stop.is_set():
+                        if row.get("state") not in CLOSED:
+                            self.update(unit, state="待核实", resume_on_start=True)
+                        if not session.stopped.done():
+                            session.stopped.set_result(unit)
                     else:
-                        session.stopped.set_result(unit)
+                        reason = "已撤销" if (session.stop.is_set() or self.stop_event.is_set()) else (
+                            "已到期" if row["expires"] is not None and time.time() >= row["expires"] - 0.5 else "已停止")
+                        try:
+                            self.finish(unit, reason)
+                        except Exception as exc:
+                            session.stopped.set_exception(RuntimeError(describe(exc)))
+                            raise
+                        else:
+                            session.stopped.set_result(unit)
 
     async def bridge(self, info, bind, peer, port):
         unit = info["unit"]
@@ -1456,7 +1713,11 @@ class Manager:
                     except queue.Empty:
                         pass
                 await asyncio.sleep(0.15)
-            self.update(unit, state="收回中")
+            if self.preserve_on_stop and not session.stop.is_set():
+                info["skip_exit_cleanup"] = True
+                self.update(unit, state="待核实", resume_on_start=True)
+            else:
+                self.update(unit, state="收回中")
         finally:
             accepting = False
             if et_tunnel is not None:

@@ -429,6 +429,13 @@ def test_client_link(alias: str) -> dict:
         err = (r_gpu.stderr or r_gpu.stdout).decode(errors="replace").strip()
         raise RuntimeError("连接失败（请确认网络连通且机主授权正在生效）：\n" + err[:400])
     gpus = [ln.strip() for ln in r_gpu.stdout.decode(errors="replace").splitlines() if ln.strip()]
+    if gpus:
+        try:
+            monitor_dir = hosts_store.data_dir() / "monitor"
+            monitor_dir.mkdir(parents=True, exist_ok=True)
+            (monitor_dir / f"link_{alias}.ready").touch()
+        except OSError:
+            pass
 
     r_sp = sp.run(
         ssh_base + ["gpu-space"],

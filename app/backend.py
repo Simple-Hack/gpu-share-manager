@@ -36,6 +36,7 @@ def main():
     import borrower_tools
     import easytier_engine
     import hosts_store
+    import monitor_console
     import ssh_scanner
     import updater
     from version import APP_VERSION, GITHUB_REPO
@@ -104,13 +105,27 @@ def main():
                 public = public_row(row)
                 workspace = row.get("workspace_origin") or cfg
                 pid = str(row.get("peer_id") or "")
-                alias = aliases.get(pid, "").strip()
-                if alias:
-                    cur_dev = str(public.get("device") or "")
-                    if is_generic_peer_host(cur_dev):
-                        public["device"] = alias
-                    elif alias.lower() not in cur_dev.lower():
-                        public["device"] = f"{alias} ({cur_dev})"
+                bpid = str(row.get("ts_backup_peer_id") or "")
+                alias_pid = pid or bpid
+                alias = aliases.get(alias_pid, "").strip()
+                if pid and aliases.get(pid, "").strip():
+                    pa = aliases[pid].strip()
+                    base_dev = str(row.get("device_base") or "").strip()
+                    cur_dev = base_dev or str(public.get("device") or "")
+                    if is_generic_peer_host(cur_dev) or pa.lower() == cur_dev.lower():
+                        public["device"] = pa
+                    elif base_dev or pa.lower() not in cur_dev.lower():
+                        public["device"] = f"{pa} ({cur_dev})"
+                if bpid and aliases.get(bpid, "").strip():
+                    ba = aliases[bpid].strip()
+                    base_bdev = str(row.get("ts_backup_device_base") or "").strip()
+                    cur_bdev = base_bdev or str(public.get("ts_backup_device") or "")
+                    if is_generic_peer_host(cur_bdev) or ba.lower() == cur_bdev.lower():
+                        public["ts_backup_device"] = ba
+                    elif base_bdev or ba.lower() not in cur_bdev.lower():
+                        public["ts_backup_device"] = f"{ba} ({cur_bdev})"
+                public["can_rename_device"] = bool(alias_pid)
+                public["device_alias"] = alias
                 row_extras = hosts_store.resolve_row_extra_dirs(row, cfg)
                 for ed in row_extras:
                     if "mount" not in ed:
@@ -148,6 +163,7 @@ def main():
             app_version=APP_VERSION,
             github_repo=GITHUB_REPO,
             easytier=easytier_engine.easytier_status(),
+            settings=hosts_store.load_settings(),
         )
 
     def find(unit):
@@ -160,11 +176,14 @@ def main():
         threading.Thread(target=fn, daemon=True).start()
 
     approval = None
+    quit_reason = "exit"
     et_stats_cache = {}
     et_poll_busy = False
+    monitor = monitor_console.BackgroundMonitor()
     try:
         attach()
         refresh()
+        monitor.start()
         retry_at = time.monotonic() + 3
         et_poll_at = time.monotonic() + 6
         while True:
@@ -216,7 +235,7 @@ def main():
                     elif kind == "warn":
                         send("warn", text=manager.target + " · " + msg)
                     refresh()
-                    if kind in ("live", "adjusted"):
+                    if kind in ("live", "adjusted", "resumed"):
                         send(kind, unit=msg)
                     elif kind == "gpus_adjusted":
                         info = json.loads(msg)
@@ -231,7 +250,13 @@ def main():
             try:
                 op = data["op"]
                 if op == "quit":
+                    quit_reason = str(data.get("reason") or "exit")
                     break
+                if op == "set_settings":
+                    saved = hosts_store.save_settings({"auto_resume": data.get("auto_resume")})
+                    send("settings", settings=saved)
+                    refresh()
+                    continue
                 if op == "_refresh_ui":
                     refresh()
                     continue
@@ -292,8 +317,18 @@ def main():
                     continue
                 if op == "set_device_alias":
                     pid = str(data.get("peer_id") or "").strip()
+                    if not pid and data.get("unit"):
+                        unit_key = str(data.get("unit") or "").strip()
+                        mgr = find(unit_key)
+                        r_snap = mgr.snapshot().get(unit_key, {})
+                        pid = str(r_snap.get("peer_id") or r_snap.get("ts_backup_peer_id") or "").strip()
+                    if not pid:
+                        raise ValueError("该授权未绑定可设置别名的 Tailscale 设备。")
                     alias = str(data.get("alias") or "").strip()
+                    old_alias = load_device_aliases().get(pid, "").strip()
                     save_device_alias(pid, alias)
+                    for m in list(managers.values()):
+                        m.sync_device_alias(pid, old_alias, alias)
                     refresh()
                     def _reload_after_alias(pid=pid):
                         ts_devs, ts_err = [], ""
@@ -308,6 +343,29 @@ def main():
                             pass
                         send("peers", devices=ts_devs, ts_error=ts_err, lans=lans, selected_peer_id=pid)
                     run_bg(_reload_after_alias)
+                    continue
+                if op == "rename_lease":
+                    unit_key = str(data.get("unit") or "").strip()
+                    who = str(data.get("who") or "").strip()
+                    purpose = str(data.get("purpose") or "").strip()
+                    mgr = find(unit_key)
+                    res = mgr.rename_lease(unit_key, who, purpose)
+                    refresh()
+                    send("lease_renamed", **res)
+                    continue
+                if op == "list_remote_dirs":
+                    seq = int(data.get("seq", 0))
+                    ssh_host = str(data.get("ssh_host") or "").strip()
+                    ssh_cfg = str(data.get("ssh_config") or "").strip()
+                    prefix = str(data.get("prefix") or "/")
+                    transport = str(data.get("transport") or "ssh").strip()
+                    def _list_dirs(seq=seq, ssh_host=ssh_host, ssh_cfg=ssh_cfg, prefix=prefix, transport=transport):
+                        try:
+                            res = ssh_scanner.complete_remote_dirs(ssh_host, prefix, ssh_cfg, transport=transport)
+                            send("remote_dirs", seq=seq, ssh_host=ssh_host, prefix=prefix, **res)
+                        except Exception as exc:
+                            send("remote_dirs", seq=seq, ssh_host=ssh_host, prefix=prefix, parent="", dirs=[], complete=False, error=describe(exc))
+                    run_bg(_list_dirs)
                     continue
                 if op == "scan_ssh":
                     seq = int(data.get("seq", 0))
@@ -581,10 +639,17 @@ def main():
                 send("error", text=describe(e))
                 refresh()
     finally:
+        monitor.stop()
+        preserve = (
+            quit_reason == "system_shutdown"
+            and bool(hosts_store.load_settings().get("auto_resume", False))
+        )
         for manager in managers.values():
+            if preserve:
+                manager.preserve_on_stop = True
             manager.stop_event.set()
         for manager in managers.values():
-            manager.shutdown()
+            manager.shutdown(preserve_for_resume=preserve)
         for lock in locks.values():
             lock.close()
 

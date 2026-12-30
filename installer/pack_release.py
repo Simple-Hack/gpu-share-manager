@@ -149,10 +149,10 @@ def cmd_manifest(root_dir: str, setup_exe: str, linux_tar: str, version: str, re
     lin_sha = hashlib.sha256(linux_path.read_bytes()).hexdigest().lower()
     now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     notes = "\n".join([
-        "- 新增内置免 root EasyTier (--no-tun) 跨网通道：免注册、借用人零安装组网软件、支持国内公益节点自动测速与自定义中转，并默认开启「首次连上自动锁单机」防转借（可随时开关或重置绑定）",
-        "- 三模跨网自由选：EasyTier 免装直通（国内快）+ Tailscale（事前强锁单机，支持直连/DERP状态提示与设备别名）+ 局域网直连",
-        "- Windows + Linux 双平台同步发布且 100% 互通：支持 Windows 中转 ↔ Linux 访问、Linux GPU 宿主机本机直跑（免中转）↔ Windows/Linux 访问",
-        "- 全功能跨平台 CLI（gpu-share）+ 安全本地 Web 界面（仅监听 127.0.0.1）+ 单向 ChaCha20-Poly1305 AEAD 加密连接码 + 双端实时显卡监控",
+        "- 显卡监控全新重构：算力利用率与显存占用分卡独立绘图，支持双图联动悬停、多卡自动精简防杂乱、跨天日期刻度与更清晰的缺采提示，显存进程列表新增启动时间与已运行时长，切监控页保留左侧导航栏。",
+        "- 左侧边栏大幅精简：授权记录压缩为清爽 2 行卡片防截断，低频项统一收进左下角独立「设置」中心（主题色、深色模式、开机自启、自动恢复、Tailscale 分享、版本更新与 GitHub）。",
+        "- 新增开机自启与可选自动恢复：Windows 支持开机静默启动到托盘持续监控（卸载自动清理），Linux 支持切换 systemd --user 自启；可选开启「启动时自动恢复未关闭的授权」，仅恢复因关机/重启/异常退出中断且未过期的授权（原连接码直接复用，手动撤销或彻底退出绝不恢复）。",
+        "- 连接与易用性优化：修复 EasyTier 与 VS Code Remote-SSH 连通、运行中动态加卡立即刷新、新增自定义主机别名与远端目录自动补全、编辑页右上角快捷返回，并精简上手教程与文档。",
     ])
     win_url = f"https://github.com/{repo}/releases/download/v{version}/{setup_path.name}"
     lin_url = f"https://github.com/{repo}/releases/download/v{version}/{linux_path.name}"

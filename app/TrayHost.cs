@@ -20,6 +20,7 @@ public sealed class TrayHost : IDisposable {
     readonly RegisteredWaitHandle wake;
     bool disposed, exitRequested, shownHint, ending;
     WindowState lastState=WindowState.Normal;
+    public bool IsSessionEnding { get { return ending; } }
 
     public static EventWaitHandle First(string appId) {
         bool first;
@@ -47,7 +48,7 @@ public sealed class TrayHost : IDisposable {
         }
     }
 
-    public TrayHost(Window w, EventWaitHandle activation) {
+    public TrayHost(Window w, EventWaitHandle activation, Action onSessionEnding = null) {
         window=w;
         caption="GPU 共享管理器";
         artwork=DrawIcon();
@@ -63,7 +64,7 @@ public sealed class TrayHost : IDisposable {
         Status("正在检查授权");
         icon.Visible=true;
         window.Closed+=(s,e)=>Dispose();
-        Application.Current.SessionEnding+=(s,e)=>ending=true;
+        Application.Current.SessionEnding+=(s,e)=>{ending=true;if(onSessionEnding!=null)try{onSessionEnding();}catch{}};
         wake=ThreadPool.RegisterWaitForSingleObject(activation,(s,t)=>Post(Reveal),null,Timeout.Infinite,false);
     }
 

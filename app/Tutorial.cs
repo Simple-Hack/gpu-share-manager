@@ -405,8 +405,8 @@ public class OnboardingController {
             return new List<StepDef> {
                 new StepDef {
                     Badge = "可选 · 仅用 Tailscale 时才看",
-                    Title = "点左下角「分享本机」给对方",
-                    Desc = "不用 Tailscale 可直接跳过。若需事前锁单机或作为备用通道，点此打开网页找到本机 → ··· → Share... 发给对方点 Accept invite 即可（首次一次）。",
+                    Title = "点左下角「设置」→「分享本机」",
+                    Desc = "不用 Tailscale 可直接跳过。若需事前锁单机或作为备用通道，打开设置里的「分享本机」定位本机 → ··· → Share... 发给对方点 Accept invite 即可（首次一次）。",
                     NavKey = "stay",
                     TargetKey = "share_link",
                     PreferSide = "right",

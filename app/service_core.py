@@ -1,6 +1,9 @@
 """Shared thread-safe service controller backing the cross-platform daemon, CLI, and Web UI."""
 from concurrent.futures import Future, TimeoutError as FutureTimeout
 from functools import partial
+import os
+from pathlib import Path
+import subprocess as sp
 import threading
 import time
 
@@ -44,6 +47,7 @@ class ServiceCore:
         self.recent_errors = []
         self._stop = threading.Event()
         self._pump_thread = None
+        self._monitor = monitor_console.BackgroundMonitor()
         self._file_inv = file_console.Inventory(on_emit=lambda ev: None)
         self._file_lock = threading.Lock()
 
@@ -51,19 +55,23 @@ class ServiceCore:
         self.attach_hosts()
         self._pump_thread = threading.Thread(target=self._pump_loop, daemon=True)
         self._pump_thread.start()
+        self._monitor.start()
 
-    def shutdown(self):
+    def shutdown(self, preserve_for_resume: bool = False):
         self._stop.set()
+        self._monitor.stop()
         with self._lock:
             mgrs = list(self.managers.values())
             lks = list(self.locks.values())
             self.managers.clear()
             self.locks.clear()
         for m in mgrs:
+            if preserve_for_resume:
+                m.preserve_on_stop = True
             m.stop_event.set()
         for m in mgrs:
             try:
-                m.shutdown()
+                m.shutdown(preserve_for_resume=preserve_for_resume)
             except Exception:
                 pass
         for lk in lks:
@@ -171,13 +179,27 @@ class ServiceCore:
                 public = public_row(row)
                 workspace = row.get("workspace_origin") or cfg
                 pid = str(row.get("peer_id") or "")
-                alias = aliases.get(pid, "").strip()
-                if alias:
-                    cur_dev = str(public.get("device") or "")
-                    if is_generic_peer_host(cur_dev):
-                        public["device"] = alias
-                    elif alias.lower() not in cur_dev.lower():
-                        public["device"] = f"{alias} ({cur_dev})"
+                bpid = str(row.get("ts_backup_peer_id") or "")
+                alias_pid = pid or bpid
+                alias = aliases.get(alias_pid, "").strip()
+                if pid and aliases.get(pid, "").strip():
+                    pa = aliases[pid].strip()
+                    base_dev = str(row.get("device_base") or "").strip()
+                    cur_dev = base_dev or str(public.get("device") or "")
+                    if is_generic_peer_host(cur_dev) or pa.lower() == cur_dev.lower():
+                        public["device"] = pa
+                    elif base_dev or pa.lower() not in cur_dev.lower():
+                        public["device"] = f"{pa} ({cur_dev})"
+                if bpid and aliases.get(bpid, "").strip():
+                    ba = aliases[bpid].strip()
+                    base_bdev = str(row.get("ts_backup_device_base") or "").strip()
+                    cur_bdev = base_bdev or str(public.get("ts_backup_device") or "")
+                    if is_generic_peer_host(cur_bdev) or ba.lower() == cur_bdev.lower():
+                        public["ts_backup_device"] = ba
+                    elif base_bdev or ba.lower() not in cur_bdev.lower():
+                        public["ts_backup_device"] = f"{ba} ({cur_bdev})"
+                public["can_rename_device"] = bool(alias_pid)
+                public["device_alias"] = alias
                 row_extras = hosts_store.resolve_row_extra_dirs(row, cfg)
                 for ed in row_extras:
                     if "mount" not in ed:
@@ -220,8 +242,59 @@ class ServiceCore:
             "platform": "windows" if platform_compat.IS_WINDOWS else "linux",
             "local_host_supported": platform_compat.IS_LINUX,
             "easytier": easytier_engine.easytier_status(),
+            "settings": self.get_settings(),
             "recent_errors": errs,
         }
+
+    # ---------------- Settings & Autostart ----------------
+
+    @staticmethod
+    def _linux_systemd_unit() -> Path:
+        xdg = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+        return Path(xdg) / "systemd" / "user" / "gpu-share-manager.service"
+
+    def _linux_autostart_status(self) -> tuple:
+        if not platform_compat.IS_LINUX:
+            return False, False
+        unit = self._linux_systemd_unit()
+        if not unit.is_file():
+            return False, False
+        try:
+            r = sp.run(
+                ["systemctl", "--user", "is-enabled", "gpu-share-manager.service"],
+                capture_output=True, text=True, timeout=4, check=False,
+            )
+            return True, r.returncode == 0 and r.stdout.strip() == "enabled"
+        except Exception:
+            return False, False
+
+    def get_settings(self) -> dict:
+        cfg = hosts_store.load_settings()
+        supported, enabled = self._linux_autostart_status()
+        cfg["autostart_supported"] = supported
+        cfg["autostart"] = enabled
+        return cfg
+
+    def update_settings(self, patch: dict) -> dict:
+        if not isinstance(patch, dict):
+            raise ValueError("设置格式无效。")
+        if "auto_resume" in patch and patch["auto_resume"] is not None:
+            hosts_store.save_settings({"auto_resume": bool(patch["auto_resume"])})
+        if "autostart" in patch and patch["autostart"] is not None:
+            if not platform_compat.IS_LINUX:
+                raise ValueError("请在桌面端「设置」中切换开机自启。")
+            supported, _ = self._linux_autostart_status()
+            if not supported:
+                raise ValueError("未检测到 systemd --user 服务（gpu-share-manager.service），无法自动切换开机自启。")
+            action = "enable" if bool(patch["autostart"]) else "disable"
+            r = sp.run(
+                ["systemctl", "--user", action, "gpu-share-manager.service"],
+                capture_output=True, text=True, timeout=8, check=False,
+            )
+            if r.returncode != 0:
+                msg = (r.stderr or r.stdout or "").strip()
+                raise RuntimeError("切换 systemd 开机自启失败：" + (msg or f"exit {r.returncode}"))
+        return {"settings": self.get_settings(), "state": self.get_state()}
 
     # ---------------- EasyTier ----------------
 
@@ -268,11 +341,32 @@ class ServiceCore:
             pass
         return {"devices": ts_devs, "ts_error": ts_err, "lans": lans}
 
-    def set_device_alias(self, peer_id: str, alias: str) -> dict:
-        save_device_alias(peer_id, alias)
+    def set_device_alias(self, peer_id: str, alias: str, unit: str = "") -> dict:
+        pid = str(peer_id or "").strip()
+        if not pid and unit:
+            mgr = self._find_manager(str(unit).strip())
+            r_snap = mgr.snapshot().get(str(unit).strip(), {})
+            pid = str(r_snap.get("peer_id") or r_snap.get("ts_backup_peer_id") or "").strip()
+        if not pid:
+            raise ValueError("该授权未绑定可设置别名的 Tailscale 设备。")
+        old_alias = load_device_aliases().get(pid, "").strip()
+        save_device_alias(pid, alias)
+        with self._lock:
+            mgrs = list(self.managers.values())
+        for m in mgrs:
+            m.sync_device_alias(pid, old_alias, alias)
         res = self.list_peers()
         res["state"] = self.get_state()
         return res
+
+    def rename_lease(self, unit: str, who: str, purpose: str) -> dict:
+        mgr = self._find_manager(unit)
+        info = mgr.rename_lease(unit, who, purpose)
+        info["state"] = self.get_state()
+        return info
+
+    def list_remote_dirs(self, ssh_host: str, prefix: str = "/", ssh_config: str = "", transport: str = "ssh") -> dict:
+        return ssh_scanner.complete_remote_dirs(ssh_host, prefix, ssh_config, transport=transport)
 
     # ---------------- Hosts ----------------
 
@@ -484,7 +578,7 @@ class ServiceCore:
         return {
             "source_kind": source_kind,
             "target": target,
-            "history": monitor_console._load_history_only(source_kind, target, window_sec=int(window_sec or 3600)),
+            **monitor_console.history_view(source_kind, target, window_sec=int(window_sec)),
         }
 
     # ---------------- Files ----------------

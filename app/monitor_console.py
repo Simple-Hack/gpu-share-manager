@@ -1,12 +1,16 @@
 """Built-in real-time GPU monitor + local rolling history for both Provider hosts and Borrower SSH links."""
 import base64
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
 import re
-import secrets
+import sqlite3
 import subprocess as sp
 import sys
+import threading
 import time
 import zlib
 
@@ -17,8 +21,17 @@ import platform_compat
 
 HIDDEN = platform_compat.HIDDEN
 SAFE_KEY_RE = re.compile(r"[^A-Za-z0-9._-]+")
-MAX_HISTORY_AGE_SEC = 7 * 86400
-MAX_HISTORY_POINTS = 2000
+MAX_HISTORY_AGE_SEC = 30 * 86400
+BLOCK_SECONDS = 300
+BACKGROUND_INTERVAL = 30
+GAP_SECONDS = BACKGROUND_INTERVAL * 2.5
+ROLLING_SECONDS = 30 * 60
+CHART_COLUMNS = 480
+TARGET_REFRESH_INTERVAL = 5
+MAX_BACKGROUND_WORKERS = 3
+# Serialize writes to the same history within this process. A fixed set of
+# locks avoids retaining host names and lets unrelated GPUs progress in parallel.
+_HISTORY_LOCKS = tuple(threading.Lock() for _ in range(32))
 
 REMOTE_HOST_LIVE = r"""
 import json, os, pwd, subprocess as sp, time
@@ -40,13 +53,39 @@ def owner_of(pid):
         pass
     return "?"
 
+def boot_time():
+    try:
+        with open("/proc/stat", "r", errors="replace") as f:
+            for line in f:
+                if line.startswith("btime "):
+                    return int(line.split()[1])
+    except (OSError, ValueError):
+        pass
+    return 0
+
+def proc_times(pid, btime, clk, now):
+    if btime > 0 and clk > 0:
+        try:
+            with open(f"/proc/{pid}/stat", "r", errors="replace") as f:
+                s = f.read()
+            rp = s.rfind(")")
+            if rp > 0:
+                fields = s[rp + 1:].split()
+                if len(fields) > 19:
+                    start_ts = int(btime + int(fields[19]) / clk)
+                    if 946684800 < start_ts <= int(now) + 60:
+                        return start_ts, max(0, int(now) - start_ts)
+        except (OSError, ValueError):
+            pass
+    return 0, 0
+
 def num(v):
     try:
         return float(v)
     except (TypeError, ValueError):
         return 0.0
 
-def run_live():
+def run_live(metrics_only=False):
     gout = run([
         "nvidia-smi",
         "--query-gpu=index,uuid,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit",
@@ -74,11 +113,20 @@ def run_live():
         uuid_map[parts[1]] = entry
 
     procs = []
+    if metrics_only:
+        print(json.dumps({"live": gpus, "live_time": time.time()}, ensure_ascii=True))
+        return
     pout = run([
         "nvidia-smi",
         "--query-compute-apps=gpu_uuid,pid,process_name,used_memory",
         "--format=csv,noheader,nounits"
     ], timeout=10).stdout
+    now = time.time()
+    btime = boot_time()
+    try:
+        clk = os.sysconf("SC_CLK_TCK")
+    except (AttributeError, ValueError, OSError):
+        clk = 100
     for line in pout.splitlines():
         parts = [c.strip() for c in line.split(",")]
         if len(parts) < 4 or parts[0] not in uuid_map:
@@ -87,6 +135,7 @@ def run_live():
         pname = os.path.basename(parts[2]) if parts[2] else "process"
         mem = int(round(num(parts[3])))
         user = owner_of(pid)
+        start_ts, elapsed = proc_times(pid, btime, clk, now)
         g = uuid_map[parts[0]]
         g["users"][user] = g["users"].get(user, 0) + mem
         procs.append({
@@ -95,6 +144,8 @@ def run_live():
             "user": user,
             "name": pname[:48],
             "mem": mem,
+            "start_time": start_ts,
+            "elapsed": elapsed,
         })
 
     for entry in gpus:
@@ -169,100 +220,251 @@ def _history_path(source_kind: str, target: str) -> Path:
     return mon_dir / f"{safe}.jsonl"
 
 
-def _append_and_load_history(source_kind: str, target: str, ts: float, gpus: list, window_sec: int = 3600) -> list:
-    path = _history_path(source_kind, target)
-    sample = {
-        "t": round(float(ts), 1),
-        "gpus": [
-            {
-                "i": int(g["index"]),
-                "u": int(g["util"]),
-                "m": int(g["mem_used"]),
-                "mt": int(g["mem_total"]),
-                "tp": int(g["temp"]),
-                "pw": int(g.get("power", 0)),
-            }
-            for g in gpus
-        ],
-    }
-    records = []
-    if path.is_file():
-        try:
-            for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    obj = json.loads(line)
-                    if isinstance(obj, dict) and "t" in obj and isinstance(obj.get("gpus"), list):
-                        records.append(obj)
-                except ValueError:
-                    continue
-        except OSError:
-            records = []
-    records.append(sample)
-    cutoff_store = time.time() - MAX_HISTORY_AGE_SEC
-    if len(records) > MAX_HISTORY_POINTS or (records and records[0]["t"] < cutoff_store):
-        records = [r for r in records if r["t"] >= cutoff_store][-MAX_HISTORY_POINTS:]
-        tmp = path.with_name(path.name + f".{secrets.token_hex(4)}.tmp")
-        try:
-            tmp.write_text("\n".join(json.dumps(r, separators=(",", ":"), ensure_ascii=True) for r in records) + "\n", encoding="utf-8")
-            os.replace(tmp, path)
-        finally:
-            tmp.unlink(missing_ok=True)
-    else:
-        try:
-            with path.open("a", encoding="utf-8") as f:
-                f.write(json.dumps(sample, separators=(",", ":"), ensure_ascii=True) + "\n")
-        except OSError:
-            pass
-
-    if window_sec > 0:
-        cutoff = float(ts) - window_sec
-        filtered = [r for r in records if r["t"] >= cutoff]
-    else:
-        filtered = records
-    # Downsample gracefully if more than 120 points for fast crisp WPF polyline rendering
-    if len(filtered) > 120:
-        step = (len(filtered) - 1) / 119.0
-        filtered = [filtered[int(round(i * step))] for i in range(120)]
-    return filtered
-
-
-def _load_history_only(source_kind: str, target: str, window_sec: int = 3600) -> list:
-    path = _history_path(source_kind, target)
-    if not path.is_file():
-        return []
-    records = []
-    try:
-        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-            line = line.strip()
-            if not line:
-                continue
+@contextmanager
+def _history_lock(path):
+    # Desktop, daemon and standalone CLI can append to the same rolling file.
+    with path.with_suffix(".lock").open("a+b") as fp:
+        deadline = time.monotonic() + 2
+        while True:
             try:
-                obj = json.loads(line)
-                if isinstance(obj, dict) and "t" in obj and isinstance(obj.get("gpus"), list):
-                    records.append(obj)
-            except ValueError:
-                continue
-    except OSError:
+                platform_compat.lock_file_nonblocking(fp)
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.02)
+        yield
+
+
+def _read_records(path):
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except FileNotFoundError:
         return []
-    if not records:
-        return []
-    if window_sec > 0:
-        cutoff = time.time() - window_sec
-        records = [r for r in records if r["t"] >= cutoff]
-    if len(records) > 120:
-        step = (len(records) - 1) / 119.0
-        records = [records[int(round(i * step))] for i in range(120)]
+    records = []
+    for line in lines:
+        try:
+            obj = json.loads(line)
+            if (isinstance(obj, dict) and isinstance(obj.get("t"), (int, float))
+                    and isinstance(obj.get("gpus"), list) and obj["gpus"]
+                    and all(isinstance(g, dict) and all(isinstance(g.get(k), int) for k in ("i","u","m","mt"))
+                            for g in obj["gpus"])):
+                records.append(obj)
+        except ValueError:
+            continue
     return records
 
 
-def sample_host_live(target: str, window_sec: int = 3600) -> dict:
+def _gap(left, right):
+    return right.get("start", right["t"]) - left["t"] > GAP_SECONDS
+
+
+def _combine(group):
+    """Retain independent peaks and their real timestamps, plus the sum for the mean."""
+    if len(group) == 1:
+        return group[0]
+    first, last = group[0], group[-1]
+    gpus = []
+    for cards in zip(*(r["gpus"] for r in group)):
+        u = max(range(len(cards)), key=lambda i: cards[i]["u"])
+        m = max(range(len(cards)), key=lambda i: cards[i]["m"])
+        gpus.append(dict(cards[u], m=cards[m]["m"], mt=cards[m]["mt"],
+                         peak_t=cards[u].get("peak_t", group[u]["t"]),
+                         mem_t=cards[m].get("mem_t", group[m]["t"]),
+                         sum_u=sum(g.get("sum_u", g["u"]) for g in cards),
+                         idle=sum(g.get("idle", int(g["u"] < 5)) for g in cards),
+                         max_tp=max(g.get("max_tp", g.get("tp", 0)) for g in cards),
+                         max_pw=max(g.get("max_pw", g.get("pw", 0)) for g in cards)))
+    return dict(t=last["t"], start=first.get("start", first["t"]),
+                n=sum(r.get("n", 1) for r in group), gpus=gpus)
+
+
+def _buckets(records, width=BLOCK_SECONDS):
+    # Never join a missing interval, or different sets of assigned devices.
+    group = []
+    for r in records:
+        if group:
+            prev = group[-1]
+            full = int(prev["t"] // width) != int(r["t"] // width)
+            if full or _gap(prev, r) or [g["i"] for g in prev["gpus"]] != [g["i"] for g in r["gpus"]]:
+                yield _combine(group)
+                group = []
+        group.append(r)
+    if group:
+        yield _combine(group)
+
+
+def _window(records, window_sec):
+    cutoff = time.time() - (min(window_sec, MAX_HISTORY_AGE_SEC) if window_sec > 0 else MAX_HISTORY_AGE_SEC)
+    visible = [r for r in records if r["t"] >= cutoff]
+    if not visible:
+        return []
+    if len(visible) > CHART_COLUMNS:
+        span = visible[-1]["t"] - visible[0]["t"]
+        width = next((w for w in (5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600)
+                      if w * CHART_COLUMNS >= span), 7200)
+        visible = list(_buckets(visible, width))
+
+    # Calculate before chart bucketing, including the part of the rolling window
+    # before the left edge. A break in sampling starts a new series.
+    result, queues, totals = [], {}, {}
+    pos = 0
+    for point in visible:
+        while pos < len(records) and records[pos]["t"] <= point["t"]:
+            r = records[pos]
+            pos += 1
+            if r["t"] < point["t"] - ROLLING_SECONDS:
+                continue
+            for g in r["gpus"]:
+                idx = g["i"]
+                q = queues.setdefault(idx, deque())
+                if q and (q[-1][3] != pos - 1 or r.get("start", r["t"]) - q[-1][0] > GAP_SECONDS):
+                    q.clear()
+                total, count = totals[idx] if q else (0, 0)
+                while q and q[0][0] <= r["t"] - ROLLING_SECONDS:
+                    _, value, n, _ = q.popleft()
+                    total -= value
+                    count -= n
+                value, n = g.get("sum_u", g["u"]), r.get("n", 1)
+                q.append((r["t"], value, n, pos))
+                totals[idx] = total + value, count + n
+        cards = []
+        for g in point["gpus"]:
+            total, count = totals[g["i"]]
+            cards.append(dict(g, avg=round(total / count, 1)))
+        result.append(dict(point, gpus=cards, gap=bool(result and _gap(result[-1], point))))
+    return result
+
+
+def _encode(r):
+    return r["t"], json.dumps(r, separators=(",", ":"))
+
+
+def _update_blocks(db, start, end):
+    """Rebuild affected five-minute blocks from the original readings only."""
+    db.execute("DELETE FROM blocks WHERE t>=? AND t<?", (start, end))
+    rows = db.execute("SELECT payload FROM samples WHERE t>=? AND t<? ORDER BY t", (start, end))
+    points = (json.loads(row[0]) for row in rows)
+    db.executemany("INSERT INTO blocks VALUES (?,?)", map(_encode, _buckets(points)))
+
+
+@contextmanager
+def _database(path, sample=None):
+    with _HISTORY_LOCKS[hash(path) % len(_HISTORY_LOCKS)]:
+        with _open_history(path, sample) as db:
+            yield db
+
+
+@contextmanager
+def _open_history(path, sample):
+    # The original JSONL stays in place. If an older process is still sampling,
+    # import its new lines without counting the same timestamp twice.
+    db = sqlite3.connect(path.with_suffix(".sqlite3"), timeout=12)
+    try:
+        db.execute("PRAGMA temp_store=MEMORY")
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("CREATE TABLE IF NOT EXISTS samples (t REAL PRIMARY KEY, payload TEXT NOT NULL)")
+        db.execute("CREATE TABLE IF NOT EXISTS blocks (t REAL PRIMARY KEY, payload TEXT NOT NULL)")
+        db.execute("CREATE TABLE IF NOT EXISTS legacy (mtime INTEGER)")
+        cutoff = time.time() - MAX_HISTORY_AGE_SEC
+        dirty = set()
+        if path.is_file():
+            stamp = path.stat().st_mtime_ns
+            if db.execute("SELECT mtime FROM legacy").fetchone() != (stamp,):
+                with _history_lock(path):
+                    old = [r for r in _read_records(path) if r["t"] >= cutoff]
+                db.executemany("INSERT OR IGNORE INTO samples VALUES (?,?)", map(_encode, old))
+                dirty.update(int(r["t"] // BLOCK_SECONDS) for r in old)
+                db.execute("DELETE FROM legacy")
+                db.execute("INSERT INTO legacy VALUES (?)", (stamp,))
+        if sample and sample["t"] >= cutoff:
+            t = sample["t"]
+            near = db.execute("SELECT 1 FROM samples WHERE t>? AND t<? LIMIT 1", (t-1, t+1)).fetchone()
+            if not near:
+                db.execute("INSERT INTO samples VALUES (?,?)", _encode(sample))
+                dirty.add(int(t // BLOCK_SECONDS))
+        if db.execute("DELETE FROM samples WHERE t<?", (cutoff,)).rowcount:
+            db.execute("DELETE FROM blocks WHERE t<?", (cutoff,))
+            dirty.add(int(cutoff // BLOCK_SECONDS))
+        for k in dirty:
+            _update_blocks(db, k * BLOCK_SECONDS, (k+1) * BLOCK_SECONDS)
+        db.commit()
+        yield db
+    finally:
+        db.close()
+
+
+def _hourly(records):
+    """Local day and hour, by GPU. No process names, account details or paths."""
+    hours = {}
+    for row in records:
+        stamp = time.strftime("%Y-%m-%d %H", time.localtime(row["t"]))
+        hour = hours.setdefault(stamp, {})
+        n = row.get("n", 1)
+        for g in row["gpus"]:
+            item = hour.setdefault(g["i"], dict(i=g["i"], n=0, total=0, peak=0, idle=0, mem=0))
+            item["n"] += n
+            item["total"] += g.get("sum_u", g["u"])
+            item["peak"] = max(item["peak"], g["u"])
+            item["idle"] += g.get("idle", int(g["u"] < 5))
+            item["mem"] = max(item["mem"], g["m"])
+    return [dict(stamp=k, gpus=list(v.values())) for k, v in hours.items()]
+
+
+def history_view(source_kind, target, window_sec=3600, sample=None, *, include_hours=True):
+    window = min(window_sec, MAX_HISTORY_AGE_SEC) if window_sec > 0 else MAX_HISTORY_AGE_SEC
+    result = {"history": [], "hours": []}
+    try:
+        path = _history_path(source_kind, target)
+        if not sample and not path.exists() and not path.with_suffix(".sqlite3").exists():
+            return result
+        with _database(path, sample) as db:
+            now = time.time()
+            since = now - window - ROLLING_SECONDS
+            blocks = []
+            if include_hours or window > 86400:
+                start = min(since, now - 7*86400) if include_hours else since
+                blocks = [json.loads(p) for p, in db.execute(
+                    "SELECT payload FROM blocks WHERE t>=? ORDER BY t", (start,))]
+            if window > 86400:
+                records = [r for r in blocks if r["t"] >= since]
+            else:
+                records = [json.loads(p) for p, in db.execute(
+                    "SELECT payload FROM samples WHERE t>=? ORDER BY t", (since,))]
+        result["history"] = _window(records, window)
+        if include_hours:
+            result["hours"] = _hourly(blocks)
+    except (OSError, sqlite3.Error):
+        result["storage_error"] = "本地监控记录暂时不可用，请检查数据目录和磁盘空间。"
+        if sample:
+            result["history"] = _window([sample], window)
+    return result
+
+
+def _sample_record(ts, gpus):
+    if not gpus:
+        return None
+    return dict(t=round(float(ts), 1), gpus=[
+        dict(i=int(g["index"]), u=int(g["util"]), m=int(g["mem_used"]), mt=int(g["mem_total"]),
+             tp=int(g["temp"]), pw=int(g.get("power", 0))) for g in gpus])
+
+
+def _append_and_load_history(source_kind, target, ts, gpus, window_sec=3600):
+    return history_view(source_kind, target, window_sec, _sample_record(ts, gpus), include_hours=False)["history"]
+
+
+def _load_history_only(source_kind, target, window_sec=3600):
+    return history_view(source_kind, target, window_sec, include_hours=False)["history"]
+
+
+def _read_host(target: str, metrics_only: bool) -> dict:
     cfg = hosts_store.get_host(target)
     report_dir = cfg.get("monitor_dir") or ""
-    script = REMOTE_HOST_LIVE + "\ntry:\n    run_live()\nexcept Exception as exc:\n    print(json.dumps({'error': str(exc)[:240]}, ensure_ascii=True))\n"
-    cmd, env = gateway.owner_python_cmd(target)
+    script = REMOTE_HOST_LIVE + (
+        f"\ntry:\n    run_live({metrics_only!r})\n"
+        "except Exception as exc:\n    print(json.dumps({'error': str(exc)[:240]}, ensure_ascii=True))\n"
+    )
+    cmd, env = gateway.owner_python_cmd(target, host_cfg=cfg)
     result = sp.run(
         cmd,
         input=script.encode("utf-8"),
@@ -282,7 +484,6 @@ def sample_host_live(target: str, window_sec: int = 3600) -> dict:
     gpus = data.get("live", [])
     procs = data.get("procs", [])
     ts = float(data.get("live_time", time.time()))
-    history = _append_and_load_history("host", target, ts, gpus, window_sec=window_sec)
     return {
         "source_kind": "host",
         "target": target,
@@ -290,16 +491,40 @@ def sample_host_live(target: str, window_sec: int = 3600) -> dict:
         "procs": procs,
         "spaces": [],
         "live_time": ts,
-        "history": history,
         "report_configured": bool(report_dir),
     }
 
 
-def fetch_host_live(target: str, window_sec: int = 3600, seq: int = 0):
-    emit("sample", seq=seq, **sample_host_live(target, window_sec=window_sec))
+def _record(data, window_sec):
+    data.update(history_view(data["source_kind"], data["target"], window_sec,
+                             _sample_record(data["live_time"], data["live"])))
+    if data["source_kind"] == "link" and data["live"]:
+        try:
+            (hosts_store.data_dir() / "monitor" / ("link_" + data["target"] + ".ready")).touch()
+        except OSError:
+            pass
+    return data
 
 
-def sample_link_live(alias: str, window_sec: int = 3600) -> dict:
+def sample_host_live(target: str, window_sec: int = 3600) -> dict:
+    return _record(_read_host(target, metrics_only=False), window_sec)
+
+
+def _parse_proc_etimes(text: str) -> dict:
+    out = {}
+    for line in (text or "").splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0].isdigit():
+            try:
+                sec = int(float(parts[1]))
+                if sec >= 0:
+                    out[parts[0]] = sec
+            except ValueError:
+                pass
+    return out
+
+
+def _read_link(alias: str, metrics_only: bool) -> dict:
     alias = str(alias or "").strip()
     if not borrower_tools.ALIAS_RE.fullmatch(alias):
         raise ValueError("SSH 别名无效。")
@@ -309,20 +534,29 @@ def sample_link_live(alias: str, window_sec: int = 3600) -> dict:
 
     remote_cmd = (
         "nvidia-smi --query-gpu=index,uuid,name,utilization.gpu,memory.used,memory.total,"
-        "temperature.gpu,power.draw,power.limit --format=csv,noheader,nounits; "
-        "echo '___PROCS___'; "
-        "nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name,used_memory "
-        "--format=csv,noheader,nounits 2>/dev/null || true; "
-        "echo '___SPACE___'; "
-        "(set -f; if [ -n \"$GPU_EXTRA_DIRS\" ]; then IFS=:; df -B1 -P \"$HOME\" $GPU_EXTRA_DIRS; else df -B1 -P \"$HOME\"; fi) 2>/dev/null || true"
+        "temperature.gpu,power.draw,power.limit --format=csv,noheader,nounits"
     )
+    if not metrics_only:
+        remote_cmd += (
+            "; echo '___PROCS___'; "
+            "nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name,used_memory "
+            "--format=csv,noheader,nounits 2>/dev/null || true; "
+            "echo '___PTIMES___'; "
+            "ps -eo pid=,etimes= 2>/dev/null || true; "
+            "echo '___SPACE___'; "
+            "(set -f; if [ -n \"$GPU_EXTRA_DIRS\" ]; then IFS=:; df -B1 -P \"$HOME\" $GPU_EXTRA_DIRS; else df -B1 -P \"$HOME\"; fi) 2>/dev/null || true"
+        )
     cfg_path = borrower_tools._ssh_dir() / "config"
     ssh_bin = platform_compat.find_exe("ssh", "ssh")
     is_et = links[alias].get("net_mode") == "easytier"
+    if metrics_only and not _link_ready(alias, is_et):
+        raise ValueError("尚未连接或隧道已停止。")
     ct = "18" if is_et else "8"
     to = 32 if is_et else 18
     res = sp.run(
-        [ssh_bin, "-F", str(cfg_path), "-T", "-oBatchMode=yes", f"-oConnectTimeout={ct}", alias, remote_cmd],
+        [ssh_bin, "-F", str(cfg_path), "-T", "-oBatchMode=yes", "-oClearAllForwardings=yes",
+         f"-oConnectTimeout={ct}", alias, remote_cmd],
+        env=dict(os.environ, GPU_MANAGER_MONITOR_PASSIVE="1") if metrics_only and is_et else None,
         stdin=sp.DEVNULL,
         capture_output=True,
         timeout=to,
@@ -335,6 +569,9 @@ def sample_link_live(alias: str, window_sec: int = 3600) -> dict:
     text = res.stdout.decode(errors="replace")
     part_gpu, rest = text.split("___PROCS___", 1) if "___PROCS___" in text else (text, "")
     part_proc, part_space = rest.split("___SPACE___", 1) if "___SPACE___" in rest else (rest, "")
+    part_proc, part_ptimes = part_proc.split("___PTIMES___", 1) if "___PTIMES___" in part_proc else (part_proc, "")
+    ptimes = _parse_proc_etimes(part_ptimes)
+    ts = time.time()
 
     gpus = []
     uuid_map = {}
@@ -368,12 +605,17 @@ def sample_link_live(alias: str, window_sec: int = 3600) -> dict:
         g = uuid_map[parts[0]]
         pname = os.path.basename(parts[2]) if parts[2] else "process"
         mem = int(round(_num(parts[3])))
+        pid_str = parts[1]
+        elapsed = ptimes.get(pid_str, 0)
+        start_ts = int(ts - elapsed) if pid_str in ptimes else 0
         procs.append({
             "gpu": g["index"],
-            "pid": parts[1],
+            "pid": pid_str,
             "user": "我的任务",
             "name": pname[:48],
             "mem": mem,
+            "start_time": start_ts,
+            "elapsed": elapsed,
         })
     for g in gpus:
         mine = sum(p["mem"] for p in procs if p["gpu"] == g["index"])
@@ -398,8 +640,6 @@ def sample_link_live(alias: str, window_sec: int = 3600) -> dict:
             except ValueError:
                 pass
 
-    ts = time.time()
-    history = _append_and_load_history("link", alias, ts, gpus, window_sec=window_sec)
     return {
         "source_kind": "link",
         "target": alias,
@@ -407,13 +647,133 @@ def sample_link_live(alias: str, window_sec: int = 3600) -> dict:
         "procs": procs,
         "spaces": spaces,
         "live_time": ts,
-        "history": history,
         "report_configured": False,
     }
 
 
-def fetch_link_live(alias: str, window_sec: int = 3600, seq: int = 0):
-    emit("sample", seq=seq, **sample_link_live(alias, window_sec=window_sec))
+def sample_link_live(alias: str, window_sec: int = 3600) -> dict:
+    return _record(_read_link(alias, metrics_only=False), window_sec)
+
+
+def _link_ready(alias, is_et):
+    # Import alone must not claim a device lock or create a borrower's workspace.
+    link_dir = borrower_tools._ssh_dir() / "gpu-links" / alias
+    try:
+        if is_et and not (link_dir / "tunnel.json").is_file():
+            return False
+        imported = (link_dir / "id_ed25519").stat().st_mtime_ns
+        path = _history_path("link", alias)
+        return any(p.is_file() and p.stat().st_mtime_ns >= imported
+                   for p in (path, path.parent / f"link_{alias}.ready"))
+    except OSError:
+        return False
+
+
+def _background_targets():
+    paused_file = hosts_store.data_dir() / "monitor" / "paused.txt"
+    try:
+        paused = {s.strip().casefold() for s in paused_file.read_text(encoding="utf-8-sig").splitlines()}
+    except FileNotFoundError:
+        paused = set()
+    except (OSError, UnicodeError):
+        return set()
+    targets = set()
+    try:
+        for target, cfg in hosts_store.load_hosts().items():
+            if target.casefold() not in paused and cfg["ssh_host"].casefold() not in paused:
+                targets.add(("host", target))
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        pass
+    for link in borrower_tools.list_imported_links():
+        alias = link["alias"]
+        if alias.casefold() not in paused and _link_ready(alias, link["net_mode"] == "easytier"):
+            targets.add(("link", alias))
+    return targets
+
+
+class BackgroundMonitor:
+    """One collector per data directory, independent of desktop tabs and Web clients."""
+
+    def __init__(self):
+        self._stop = threading.Event()
+        self._thread = None
+
+    def start(self):
+        if self._thread is None:
+            self._thread = threading.Thread(target=self._run, name="gpu-monitor", daemon=True)
+            self._thread.start()
+
+    def stop(self):
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=1)
+
+    def _run(self):
+        directory = hosts_store.data_dir() / "monitor"
+        while not self._stop.is_set():
+            try:
+                directory.mkdir(parents=True, exist_ok=True)
+                with (directory / "sampler.lock").open("a+b") as lock:
+                    platform_compat.lock_file_nonblocking(lock)
+                    self._collect()
+            except OSError:
+                self._stop.wait(5)
+
+    def _sample(self, key):
+        kind, target = key
+        if self._stop.is_set():
+            return
+        read = _read_link if kind == "link" else _read_host
+        data = read(target, metrics_only=True)
+        if not data["live"]:
+            raise ValueError("未检测到显卡")
+        if not self._stop.is_set() and key in _background_targets():
+            with _database(path=_history_path(kind, target),
+                           sample=_sample_record(data["live_time"], data["live"])):
+                pass
+
+    def _collect(self):
+        due, failures, running = {}, {}, {}
+        pool = ThreadPoolExecutor(max_workers=MAX_BACKGROUND_WORKERS, thread_name_prefix="gpu-sample")
+        try:
+            while not self._stop.is_set():
+                now = time.monotonic()
+                targets = _background_targets()
+                for key in set(due) - targets:
+                    due.pop(key)
+                    failures.pop(key, None)
+                for key, job in list(running.items()):
+                    if not job.done():
+                        continue
+                    del running[key]
+                    if job.exception() is not None and key in targets:
+                        failures[key] = min(4, failures.get(key, 0) + 1)
+                        due[key] = now + min(300, BACKGROUND_INTERVAL * 2 ** failures[key])
+                    else:
+                        failures.pop(key, None)
+                for key in sorted(targets, key=lambda k: (due.get(k, 0), k)):
+                    if len(running) >= MAX_BACKGROUND_WORKERS or self._stop.is_set():
+                        break
+                    if key in running or due.get(key, 0) > now:
+                        continue
+                    # Count recent foreground/CLI readings towards the interval too.
+                    try:
+                        age = time.time() - _history_path(*key).with_suffix(".sqlite3").stat().st_mtime
+                        if 0 <= age < BACKGROUND_INTERVAL - 1:
+                            due[key] = now + BACKGROUND_INTERVAL - age
+                            continue
+                    except FileNotFoundError:
+                        pass
+                    except OSError:
+                        due[key] = now + BACKGROUND_INTERVAL
+                        continue
+                    due[key] = now + BACKGROUND_INTERVAL
+                    running[key] = pool.submit(self._sample, key)
+                delay = min(2, TARGET_REFRESH_INTERVAL) if running else TARGET_REFRESH_INTERVAL
+                upcoming = [t - now for t in due.values() if t > now]
+                self._stop.wait(min([delay] + upcoming))
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
 
 
 def fetch_external_report(target: str, regen: bool = False, days: int = 7, seq: int = 0):
@@ -483,17 +843,18 @@ def main():
             if op == "quit":
                 break
             if op == "fetch_live":
-                if source_kind == "link":
-                    fetch_link_live(target, window_sec=window_sec, seq=seq)
-                else:
-                    fetch_host_live(target, window_sec=window_sec, seq=seq)
+                if data.get("preview"):
+                    emit("history_preview", seq=seq, source_kind=source_kind, target=target,
+                         **history_view(source_kind, target, window_sec))
+                sample = sample_link_live if source_kind == "link" else sample_host_live
+                emit("sample", seq=seq, **sample(target, window_sec=window_sec))
             elif op == "load_history":
                 emit(
                     "history",
                     seq=seq,
                     source_kind=source_kind,
                     target=target,
-                    history=_load_history_only(source_kind, target, window_sec=window_sec),
+                    **history_view(source_kind, target, window_sec),
                 )
             elif op == "fetch_report":
                 fetch_external_report(target, bool(data.get("regen", False)), int(data.get("days", 7)), seq)

@@ -12,7 +12,7 @@
    <DockPanel Margin="0,0,0,8">
     <StackPanel Orientation="Horizontal" DockPanel.Dock="Right" VerticalAlignment="Center" Margin="10,0,0,0">
      <Button Name="ToggleExternalBtn" Visibility="Collapsed" Height="34" Padding="11,0" Margin="0,0,8,0" BorderBrush="{DynamicResource SelectedEdge}" Foreground="{DynamicResource Link}" Content="历史 report.html"/>
-     <ComboBox Name="AutoInterval" Height="34" Width="96" SelectedIndex="1" FontSize="12.5" Padding="10,5" VerticalContentAlignment="Center" Margin="0,0,8,0" ToolTip="自动采样刷新间隔">
+     <ComboBox Name="AutoInterval" Height="34" Width="96" SelectedIndex="1" FontSize="12.5" Padding="10,5" VerticalContentAlignment="Center" Margin="0,0,8,0" ToolTip="仅控制页面刷新。后台每 30 秒采样，收至托盘后继续。">
       <ComboBoxItem Tag="5" Content="每 5 秒"/>
       <ComboBoxItem Tag="15" Content="每 15 秒"/>
       <ComboBoxItem Tag="30" Content="每 30 秒"/>
@@ -48,77 +48,123 @@
 
      <!-- Live Content Stack -->
      <StackPanel Name="LiveContent" Visibility="Collapsed">
-      <!-- KPI Summary Strip -->
-      <UniformGrid Columns="4" Margin="0,0,0,12">
-       <Border Background="{DynamicResource Inset}" BorderBrush="{DynamicResource Edge}" BorderThickness="1" CornerRadius="11" Padding="14,11" Margin="0,0,10,0">
-        <StackPanel>
-         <TextBlock Text="在线显卡" Style="{StaticResource soft}" FontSize="12"/>
-         <TextBlock Name="KpiCount" Text="0 张" FontSize="20" FontWeight="SemiBold" Margin="0,4,0,2"/>
-         <TextBlock Name="KpiBusy" Text="—" Style="{StaticResource soft}" FontSize="11.5"/>
-        </StackPanel>
-       </Border>
-       <Border Background="{DynamicResource Inset}" BorderBrush="{DynamicResource Edge}" BorderThickness="1" CornerRadius="11" Padding="14,11" Margin="0,0,10,0">
-        <StackPanel>
-         <TextBlock Text="平均算力占用" Style="{StaticResource soft}" FontSize="12"/>
-         <TextBlock Name="KpiUtil" Text="0%" FontSize="20" FontWeight="SemiBold" Margin="0,4,0,2"/>
-         <TextBlock Name="KpiUtilSub" Text="实时 GPU 均值" Style="{StaticResource soft}" FontSize="11.5"/>
-        </StackPanel>
-       </Border>
-       <Border Background="{DynamicResource Inset}" BorderBrush="{DynamicResource Edge}" BorderThickness="1" CornerRadius="11" Padding="14,11" Margin="0,0,10,0">
-        <StackPanel>
-         <TextBlock Text="总显存占用" Style="{StaticResource soft}" FontSize="12"/>
-         <TextBlock Name="KpiMem" Text="0 / 0 G" FontSize="20" FontWeight="SemiBold" Margin="0,4,0,2"/>
-         <TextBlock Name="KpiMemPct" Text="—" Style="{StaticResource soft}" FontSize="11.5"/>
-        </StackPanel>
-       </Border>
-       <Border Background="{DynamicResource Inset}" BorderBrush="{DynamicResource Edge}" BorderThickness="1" CornerRadius="11" Padding="14,11">
-        <StackPanel>
-         <TextBlock Text="温度 / 功耗" Style="{StaticResource soft}" FontSize="12"/>
-         <TextBlock Name="KpiTemp" Text="— °C" FontSize="20" FontWeight="SemiBold" Margin="0,4,0,2"/>
-         <TextBlock Name="KpiPower" Text="—" Style="{StaticResource soft}" FontSize="11.5"/>
-        </StackPanel>
-       </Border>
-      </UniformGrid>
-
-      <!-- Responsive Uniform GPU Cards Grid -->
       <Grid Name="GpuCardsHost" Margin="0,0,0,12"/>
 
-      <!-- Built-in Native Real-Time Trend Chart -->
-      <Border Background="{DynamicResource Inset}" BorderBrush="{DynamicResource Edge}" BorderThickness="1" CornerRadius="12" Padding="16,13" Margin="0,0,0,12">
+      <!-- Timeline Controls Toolbar -->
+      <StackPanel Margin="0,2,0,10">
+       <DockPanel Margin="2,0,2,8">
+        <StackPanel Orientation="Horizontal" DockPanel.Dock="Right" VerticalAlignment="Center" Margin="10,0,0,0">
+         <Button Name="GapToggle" Visibility="Collapsed" Padding="9,2" Height="28" FontSize="11.5"
+                 Margin="0,0,8,0" Foreground="{DynamicResource Link}" ToolTip="在折叠缺采时段和真实时间比例之间切换"/>
+         <Border Background="{DynamicResource Group}" CornerRadius="8" Padding="3">
+          <StackPanel Name="ChartRange" Orientation="Horizontal">
+           <RadioButton Content="15 分钟" GroupName="TrendRange" Height="26" FontSize="12" Tag="900"/>
+           <RadioButton Content="1 小时" GroupName="TrendRange" Height="26" FontSize="12" Tag="3600" IsChecked="True"/>
+           <RadioButton Content="24 小时" GroupName="TrendRange" Height="26" FontSize="12" Tag="86400"/>
+           <RadioButton Content="7 天" GroupName="TrendRange" Height="26" FontSize="12" Tag="604800"/>
+           <RadioButton Content="30 天" GroupName="TrendRange" Height="26" FontSize="12" Tag="2592000"/>
+          </StackPanel>
+         </Border>
+        </StackPanel>
+        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+         <ComboBox Name="ChartGpuFilter" Height="30" MinWidth="96" FontSize="12" Padding="8,3" VerticalContentAlignment="Center" Margin="0,0,10,0"/>
+         <TextBlock Name="PeriodStats" Style="{StaticResource soft}" FontSize="12"/>
+        </StackPanel>
+       </DockPanel>
+       <DockPanel Margin="2,0,2,0">
+        <TextBlock Name="TrendReadout" DockPanel.Dock="Right" Style="{StaticResource soft}" FontSize="11.5" Margin="10,0,0,0" VerticalAlignment="Center"/>
+        <WrapPanel Name="TrendLegend"/>
+       </DockPanel>
+      </StackPanel>
+
+      <!-- Chart 1: GPU Utilization Timeline -->
+      <Border Name="UtilCard" Panel.ZIndex="1" Background="{DynamicResource Inset}" BorderBrush="{DynamicResource Edge}" BorderThickness="1" CornerRadius="12" Padding="18,14,18,12" Margin="0,0,0,12">
        <StackPanel>
-        <DockPanel Margin="0,0,0,8">
+        <DockPanel Margin="0,0,0,6">
          <StackPanel Orientation="Horizontal" DockPanel.Dock="Right" VerticalAlignment="Center">
-          <ComboBox Name="ChartGpuFilter" Height="29" MinWidth="100" FontSize="12" Padding="8,3" VerticalContentAlignment="Center" Margin="0,0,8,0"/>
-          <ComboBox Name="ChartRange" Height="29" Width="88" SelectedIndex="1" FontSize="12" Padding="8,3" VerticalContentAlignment="Center">
-           <ComboBoxItem Tag="900" Content="15 分钟"/>
-           <ComboBoxItem Tag="3600" Content="1 小时"/>
-           <ComboBoxItem Tag="86400" Content="24 小时"/>
-           <ComboBoxItem Tag="0" Content="全部记录"/>
-          </ComboBox>
+          <Border Name="UtilSpikeToggle" Cursor="Hand" Background="Transparent" BorderBrush="{DynamicResource Edge}" BorderThickness="1" CornerRadius="6" Padding="7,2" Margin="0,0,12,0" ToolTip="点击显示或隐藏瞬时/峰值细线（3 张卡及以上默认隐藏，减少曲线交错）">
+           <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+            <Border Width="14" Height="1.5" Background="{DynamicResource Muted}" Opacity="0.65" Margin="0,0,5,0" VerticalAlignment="Center"/>
+            <TextBlock Name="UtilThinKey" Text="峰值" Style="{StaticResource soft}" FontSize="11.5"/>
+           </StackPanel>
+          </Border>
+          <Border Width="16" Height="2.8" CornerRadius="1.4" Background="{DynamicResource Body}" Margin="0,0,5,0" VerticalAlignment="Center"/>
+          <TextBlock Text="30 分钟均值" Style="{StaticResource soft}" FontSize="11.5"/>
          </StackPanel>
          <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-          <TextBlock Text="实时占用趋势" FontSize="14.5" FontWeight="SemiBold" VerticalAlignment="Center"/>
-          <Border Width="8" Height="8" CornerRadius="4" Background="{DynamicResource Primary}" Margin="14,0,5,0" VerticalAlignment="Center"/>
-          <TextBlock Text="算力 %" FontSize="12" Foreground="{DynamicResource Body}" VerticalAlignment="Center"/>
-          <Border Width="8" Height="8" CornerRadius="4" Background="{DynamicResource Good}" Margin="12,0,5,0" VerticalAlignment="Center"/>
-          <TextBlock Text="显存 %" FontSize="12" Foreground="{DynamicResource Body}" VerticalAlignment="Center"/>
+          <TextBlock Text="算力利用率" Foreground="{DynamicResource Ink}" FontSize="14.5" FontWeight="SemiBold"/>
+          <TextBlock Name="UtilSub" Style="{StaticResource soft}" FontSize="11.5" Margin="10,0,0,0" Text="移动鼠标查看对应时刻读数"/>
          </StackPanel>
         </DockPanel>
-        <Grid Height="174">
-         <Canvas Name="TrendCanvas" ClipToBounds="True"/>
-         <Border Name="TrendEmptyPill" Visibility="Collapsed" HorizontalAlignment="Center" VerticalAlignment="Center" Background="{DynamicResource Surface}" BorderBrush="{DynamicResource Edge}" BorderThickness="1" CornerRadius="8" Padding="12,6">
-          <TextBlock Name="TrendEmptyText" Style="{StaticResource soft}" FontSize="12" Text="正在收集采样点，稍候将自动绘制实时趋势曲线…"/>
+        <Grid Height="204">
+         <Canvas Name="UtilCanvas" Background="Transparent" ClipToBounds="True" Cursor="Cross"/>
+         <Canvas Name="UtilOverlay" IsHitTestVisible="False" ClipToBounds="False"/>
+         <Border Name="UtilEmptyPill" IsHitTestVisible="False" Visibility="Collapsed" HorizontalAlignment="Center" VerticalAlignment="Center" Background="{DynamicResource Surface}" BorderBrush="{DynamicResource Edge}" BorderThickness="1" CornerRadius="8" Padding="12,6">
+          <TextBlock Name="UtilEmptyText" Style="{StaticResource soft}" FontSize="12"/>
          </Border>
         </Grid>
        </StackPanel>
       </Border>
+
+      <!-- Chart 2: VRAM Usage Timeline -->
+      <Border Name="MemCard" Panel.ZIndex="1" Background="{DynamicResource Inset}" BorderBrush="{DynamicResource Edge}" BorderThickness="1" CornerRadius="12" Padding="18,14,18,12" Margin="0,0,0,12">
+       <StackPanel>
+        <DockPanel Margin="0,0,0,6">
+         <TextBlock Name="MemHint" DockPanel.Dock="Right" Style="{StaticResource soft}" FontSize="11.5" VerticalAlignment="Center" Text="悬停优先显示显存"/>
+         <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+          <TextBlock Text="显存占用" Foreground="{DynamicResource Ink}" FontSize="14.5" FontWeight="SemiBold"/>
+          <TextBlock Name="MemSub" Style="{StaticResource soft}" FontSize="11.5" Margin="10,0,0,0" Text="单位 GiB · 窗口峰值显存"/>
+         </StackPanel>
+        </DockPanel>
+        <Grid Height="168">
+         <Canvas Name="MemCanvas" Background="Transparent" ClipToBounds="True" Cursor="Cross"/>
+         <Canvas Name="MemOverlay" IsHitTestVisible="False" ClipToBounds="False"/>
+         <Border Name="MemEmptyPill" IsHitTestVisible="False" Visibility="Collapsed" HorizontalAlignment="Center" VerticalAlignment="Center" Background="{DynamicResource Surface}" BorderBrush="{DynamicResource Edge}" BorderThickness="1" CornerRadius="8" Padding="12,6">
+          <TextBlock Name="MemEmptyText" Style="{StaticResource soft}" FontSize="12"/>
+         </Border>
+        </Grid>
+       </StackPanel>
+      </Border>
+
+      <StackPanel Name="ReportSections">
+       <Border Background="{DynamicResource Inset}" BorderBrush="{DynamicResource Edge}" BorderThickness="1" CornerRadius="12" Padding="18,15" Margin="0,0,0,12">
+        <StackPanel>
+         <DockPanel Margin="0,0,0,10">
+          <StackPanel Orientation="Horizontal" DockPanel.Dock="Right">
+           <TextBlock Text="低" Style="{StaticResource soft}" FontSize="11"/>
+           <Border Width="110" Height="8" CornerRadius="4" Margin="8,0">
+            <Border.Background><LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
+             <GradientStop Color="#376196" Offset="0"/><GradientStop Color="#209CAF" Offset="0.5"/><GradientStop Color="#5CD3A3" Offset="1"/>
+            </LinearGradientBrush></Border.Background>
+           </Border>
+           <TextBlock Text="高     灰色表示无采样" Style="{StaticResource soft}" FontSize="11"/>
+          </StackPanel>
+          <StackPanel Orientation="Horizontal">
+           <TextBlock Text="算力热力图" FontWeight="SemiBold" Foreground="{DynamicResource Ink}" FontSize="15"/>
+           <TextBlock Name="HeatPeriod" Margin="12,0,0,0" Style="{StaticResource soft}" FontSize="12"/>
+          </StackPanel>
+         </DockPanel>
+         <Grid Name="HeatGrid"/>
+         <TextBlock Name="HeatDetail" Margin="0,8,0,0" Style="{StaticResource soft}" FontSize="12"/>
+        </StackPanel>
+       </Border>
+       <Border Background="{DynamicResource Inset}" BorderBrush="{DynamicResource Edge}" BorderThickness="1" CornerRadius="12" Padding="18,15" Margin="0,0,0,12">
+        <StackPanel>
+         <DockPanel Margin="0,0,0,9">
+          <TextBlock Text="算力低于 5% 的样本计为空闲" DockPanel.Dock="Right" Style="{StaticResource soft}" FontSize="12"/>
+          <TextBlock Text="最近 24 小时" FontSize="15" FontWeight="SemiBold" Foreground="{DynamicResource Ink}"/>
+         </DockPanel>
+         <StackPanel Name="HourRows"/>
+        </StackPanel>
+       </Border>
+      </StackPanel>
 
       <!-- Active Processes Card -->
       <Border Name="ProcsCard" Background="{DynamicResource Inset}" BorderBrush="{DynamicResource Edge}" BorderThickness="1" CornerRadius="12" Padding="16,13" Margin="0,0,0,12">
        <StackPanel>
         <DockPanel Margin="0,0,0,8">
          <TextBlock Name="ProcsSummary" DockPanel.Dock="Right" Style="{StaticResource soft}" FontSize="12" VerticalAlignment="Center"/>
-         <TextBlock Text="显存运行进程" FontSize="14.5" FontWeight="SemiBold"/>
+         <TextBlock Text="显存运行进程" Foreground="{DynamicResource Ink}" FontSize="14.5" FontWeight="SemiBold"/>
         </DockPanel>
         <StackPanel Name="ProcsList"/>
        </StackPanel>
@@ -128,7 +174,7 @@
       <Border Name="SpacesCard" Visibility="Collapsed" Background="{DynamicResource Inset}" BorderBrush="{DynamicResource Edge}" BorderThickness="1" CornerRadius="12" Padding="16,13">
        <StackPanel>
         <DockPanel Margin="0,0,0,8">
-         <TextBlock Text="已授权目录剩余空间" FontSize="14.5" FontWeight="SemiBold"/>
+         <TextBlock Text="已授权目录剩余空间" Foreground="{DynamicResource Ink}" FontSize="14.5" FontWeight="SemiBold"/>
         </DockPanel>
         <StackPanel Name="SpacesList"/>
        </StackPanel>

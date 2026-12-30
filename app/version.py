@@ -1,7 +1,7 @@
 """Application version and GitHub update manifest constants."""
 
 APP_NAME = "GPU 共享管理器"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 GITHUB_REPO = "paperlark/gpu-share-manager"
 MANIFEST_URLS = (
     f"https://raw.githubusercontent.com/{GITHUB_REPO}/main/manifest.json",

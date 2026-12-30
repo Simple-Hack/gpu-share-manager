@@ -5,6 +5,7 @@ using System.IO;
 using System.Text;
 using System.Diagnostics;
 using System.Windows;
+using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Controls;
 using System.Windows.Markup;
@@ -31,8 +32,12 @@ public class Row {
     public string Who {get;set;}
     public string Purpose {get;set;}
     public string Note {get;set;}
+    public string SidebarSub {get;set;}
+    public string SidebarTip {get;set;}
     public double Start, End, Used, Stopped;
     public bool Live {get{return State=="使用中";}}
+    public bool CanRenameDevice {get{return Raw.ContainsKey("can_rename_device")&&Convert.ToBoolean(Raw["can_rename_device"]);}}
+    public string DeviceAlias {get{return S(Raw,"device_alias","");}}
     public bool Closed {get{return State=="已撤销"||State=="已停止"||State=="已到期";}}
     public bool Archived {get{return Closed&&Raw.ContainsKey("archived")&&object.Equals(Raw["archived"],true);}}
     public string Profile {get{return Raw.ContainsKey("profile_id")?(string)Raw["profile_id"]:"";}}
@@ -98,6 +103,10 @@ public class Row {
         Period=Unlimited?"不过期":Desk.Span(Convert.ToInt32(r["minutes"]));
         string tag=string.IsNullOrEmpty(GpuModel)?Target:GpuModel;
         Note=tag+" · "+(Archived?"历史":Role)+"   ·   "+Desk.When(Start,"MM-dd  HH:mm")+"   ·   "+Period;
+        string pClean=(Purpose??"").Trim();
+        bool hasCustomPurpose=!string.IsNullOrEmpty(pClean)&&pClean!="共享使用"&&pClean!="自用"&&pClean!=Who;
+        SidebarSub=tag+" · "+(hasCustomPurpose?pClean:Desk.When(Start,"MM-dd HH:mm"));
+        SidebarTip=Who+(string.IsNullOrEmpty(pClean)?"":(" · "+pClean))+"\n"+Note;
     }
 }
 
@@ -108,6 +117,7 @@ public class Desk {
     Window w;
     FileDesk files;
     MonitorDesk monitor;
+    string openMonitorTarget;
     HostsDesk hostsDesk;
     BorrowerDesk borrowerDesk;
     TutorialDesk tutorialDesk;
@@ -116,9 +126,13 @@ public class Desk {
     int spotlightTicks;
     string adjusting="", gpuAdjusting="", backingUp="";
     bool filtering,changing,rebuildingTargets,updateForced,updateDownloading,autoUpdateTriggered,tourShowingDemo;
+    bool autoResumeEnabled,sessionEnding,quitSent;
+    string updateStatusText="v"+AppPaths.AppVersion+" · 检查更新";
+    Action refreshSettingsDialog;
     D latestUpdate;
     D etStatus;
     string etCustomRelay="";
+    string selectedTargetId="", pendingNewHostId="", lastEditorGpuSig="";
     bool etRelaysLoaded;
     List<HostConfig> hosts=new List<HostConfig>();
     HashSet<string> available=new HashSet<string>();
@@ -158,7 +172,7 @@ public class Desk {
     FrameworkElement ResolveSpotlightTarget(string key){
         switch(key){
             case "hosts_scan": return hostsDesk==null?null:hostsDesk.View.FindName("HostsActionBar") as FrameworkElement;
-            case "share_link": return E<FrameworkElement>("ShareLinkWrap");
+            case "share_link": return E<FrameworkElement>("SettingsBtnWrap");
             case "create_btn": return E<FrameworkElement>("Create");
             case "send_bar": return tourShowingDemo?E<FrameworkElement>("TourDemoSendBar"):E<FrameworkElement>("SendBar");
             case "files_top": return files==null?null:files.View.FindName("FileTopBar") as FrameworkElement;
@@ -201,21 +215,21 @@ public class Desk {
     }
     void ClearShareSpotlight(){
         if(spotlightTimer!=null){spotlightTimer.Stop();spotlightTimer=null;}
-        var wrap=E<Border>("ShareLinkWrap");
+        var wrap=E<Border>("SettingsBtnWrap");
         if(wrap!=null){wrap.BorderBrush=Brushes.Transparent;wrap.Background=Brushes.Transparent;}
         var call=E<FrameworkElement>("ShareCallout");
         if(call!=null)call.Visibility=Visibility.Collapsed;
     }
     void HighlightShareLink(){
         ClearShareSpotlight();
-        var wrap=E<Border>("ShareLinkWrap");
+        var wrap=E<Border>("SettingsBtnWrap");
         var call=E<FrameworkElement>("ShareCallout");
         if(wrap==null)return;
         spotlightTicks=0;
         wrap.BorderBrush=Appearance.Paint("Primary");
         wrap.Background=Appearance.Paint("Soft");
         if(call!=null)call.Visibility=Visibility.Visible;
-        Status("← 请看左下角高亮按钮「分享本机（Tailscale）」，点击即可在浏览器定位本机并分享给借用人！");
+        Status("← 点左下角「设置」→「分享本机（Tailscale）」即可在浏览器定位本机并分享给借用人！");
         spotlightTimer=new DispatcherTimer{Interval=TimeSpan.FromMilliseconds(420)};
         spotlightTimer.Tick+=(s,e)=>{
             spotlightTicks++;
@@ -243,15 +257,280 @@ public class Desk {
     void On(string k,Action a){Btn(k).Click+=(s,e)=>{try{a();}catch(Exception ex){Alert(ex.Message);}};}
     void Alert(string t){if(tray!=null&&!w.IsVisible)tray.Reveal();Appearance.Prompt(w,"GPU 共享管理器",t);}
     bool Ask(string t,string action="确认",bool danger=false){return Appearance.Prompt(w,"请确认操作",t,action,danger);}
-    void ChangeAppearance(bool save){
-        Appearance.Set(w,Radio("Orange")?"Orange":Radio("Purple")?"Purple":"Blue",Forever("Dark"));
+    void ChangeAppearance(bool save,string hueOverride=null,bool? darkOverride=null){
+        string hue=string.IsNullOrEmpty(hueOverride)?Appearance.Hue:hueOverride;
+        bool dark=darkOverride.HasValue?darkOverride.Value:Forever("Dark");
+        var sideDark=E<CheckBox>("Dark");
+        if(sideDark!=null&&sideDark.IsChecked!=dark)sideDark.IsChecked=dark;
+        Appearance.Set(w,hue,dark);
         filtering=true;
         try{E<ListBox>("Records").Items.Refresh();}finally{filtering=false;}
         if(editing)Enable();else Details();
         if(monitor!=null)monitor.RefreshTheme();
         if(hostsDesk!=null)hostsDesk.SetHosts(hosts,AppPaths.DataDir);
         if(onboarding!=null)onboarding.RefreshTheme();
+        UpdateVersionBadge();
+        if(refreshSettingsDialog!=null)refreshSettingsDialog();
         if(save)try{Appearance.Save();}catch(Exception e){Alert("已切换外观，但未能保存偏好。"+e.Message);}
+    }
+    void UpdateVersionBadge(){
+        var dot=E<System.Windows.Shapes.Ellipse>("UpdateDot");
+        var ver=Txt("VersionTag");
+        var btn=Btn("SettingsBtn");
+        bool hasUpd=latestUpdate!=null&&latestUpdate.ContainsKey("has_update")&&Convert.ToBoolean(latestUpdate["has_update"]);
+        if(dot!=null){
+            dot.Visibility=hasUpd?Visibility.Visible:Visibility.Collapsed;
+            dot.Fill=Appearance.Paint(updateForced?"Danger":"Link");
+        }
+        if(ver!=null){
+            if(updateDownloading){
+                ver.Text="下载中…";
+                ver.Foreground=Appearance.Paint("Link");
+            }else if(hasUpd){
+                ver.Text=updateForced?"需更新":"有更新";
+                ver.Foreground=Appearance.Paint(updateForced?"Danger":"Link");
+            }else{
+                ver.Text="v"+AppPaths.AppVersion;
+                ver.Foreground=Appearance.Paint("Muted");
+            }
+        }
+        if(btn!=null){
+            btn.ToolTip="外观、开机自启、自动恢复、Tailscale 分享与更新（"+updateStatusText+"）";
+        }
+        if(refreshSettingsDialog!=null)refreshSettingsDialog();
+    }
+    void SendQuit(string reason,int waitMs){
+        if(quitSent)return;
+        quitSent=true;
+        quitting=true;
+        timer.Stop();
+        files.Stop();
+        if(monitor!=null)monitor.Stop();
+        if(proc!=null&&!proc.HasExited){
+            try{Send(new{op="quit",reason=reason});}catch{}
+            if(waitMs>0){
+                try{proc.WaitForExit(waitMs);}catch{}
+            }
+        }
+    }
+    public void HandleSessionEnding(){
+        sessionEnding=true;
+        SendQuit("system_shutdown",3500);
+    }
+    void OpenSettingsDialog(){
+        ClearShareSpotlight();
+        var dialog=new Window{
+            Title="设置",
+            Owner=w,
+            ShowInTaskbar=false,
+            WindowStartupLocation=WindowStartupLocation.CenterOwner,
+            SizeToContent=SizeToContent.Height,
+            Width=468,
+            ResizeMode=ResizeMode.NoResize,
+            FontFamily=w.FontFamily,
+            FontSize=14
+        };
+        dialog.SetResourceReference(Window.BackgroundProperty,"Surface");
+        dialog.SetResourceReference(Window.ForegroundProperty,"Ink");
+        dialog.SourceInitialized+=(s,e)=>Appearance.Frame(dialog);
+
+        var rootPanel=new StackPanel{Margin=new Thickness(24,20,24,20)};
+
+        var head=new DockPanel{Margin=new Thickness(0,0,0,4)};
+        var verBadge=new TextBlock{Text="v"+AppPaths.AppVersion,FontSize=12.5,VerticalAlignment=VerticalAlignment.Center};
+        verBadge.SetResourceReference(TextBlock.ForegroundProperty,"Muted");
+        DockPanel.SetDock(verBadge,Dock.Right);
+        head.Children.Add(verBadge);
+        head.Children.Add(new TextBlock{Text="设置",FontSize=19,FontWeight=FontWeights.SemiBold});
+        rootPanel.Children.Add(head);
+
+        Func<string,TextBlock> secTitle=label=>{
+            var tb=new TextBlock{Text=label,FontSize=12,FontWeight=FontWeights.SemiBold,Margin=new Thickness(2,14,0,6)};
+            tb.SetResourceReference(TextBlock.ForegroundProperty,"Muted");
+            return tb;
+        };
+        Func<UIElement,Border> card=inner=>{
+            var b=new Border{CornerRadius=new CornerRadius(11),BorderThickness=new Thickness(1),Padding=new Thickness(14,12,14,12),Child=inner};
+            b.SetResourceReference(Border.BackgroundProperty,"Inset");
+            b.SetResourceReference(Border.BorderBrushProperty,"Line");
+            return b;
+        };
+        Func<Border> divider=()=>{
+            var d=new Border{Height=1,Margin=new Thickness(0,10,0,10)};
+            d.SetResourceReference(Border.BackgroundProperty,"Line");
+            return d;
+        };
+        var switchStyle=(Style)w.FindResource("ToggleSwitch");
+        var swatchStyle=(Style)w.FindResource("Swatch");
+        var btnStyle=(Style)w.FindResource(typeof(Button));
+
+        // 1. 外观
+        rootPanel.Children.Add(secTitle("外观"));
+        var appearBody=new StackPanel();
+        var hueRow=new DockPanel();
+        var swatches=new StackPanel{Orientation=Orientation.Horizontal,VerticalAlignment=VerticalAlignment.Center};
+        var hueBtns=new Dictionary<string,RadioButton>();
+        var hueDefs=new[]{
+            Tuple.Create("Blue","海蓝","#2672E4"),
+            Tuple.Create("Orange","暖橙","#E5691E"),
+            Tuple.Create("Purple","紫罗兰","#7857E6")
+        };
+        foreach(var hd in hueDefs){
+            string key=hd.Item1;
+            var rb=new RadioButton{
+                GroupName="SettingsColors",
+                ToolTip=hd.Item2,
+                Style=swatchStyle,
+                Background=new SolidColorBrush((Color)ColorConverter.ConvertFromString(hd.Item3)),
+                IsChecked=(Appearance.Hue==key),
+                Margin=new Thickness(2,0,0,0)
+            };
+            rb.Click+=(s,e)=>ChangeAppearance(true,key,null);
+            hueBtns[key]=rb;
+            swatches.Children.Add(rb);
+        }
+        DockPanel.SetDock(swatches,Dock.Right);
+        hueRow.Children.Add(swatches);
+        hueRow.Children.Add(new TextBlock{Text="主题色",FontSize=13.5,FontWeight=FontWeights.SemiBold,VerticalAlignment=VerticalAlignment.Center});
+        appearBody.Children.Add(hueRow);
+        appearBody.Children.Add(divider());
+        var darkRow=new DockPanel();
+        var dlgDark=new CheckBox{Style=switchStyle,IsChecked=Appearance.Dark};
+        dlgDark.Click+=(s,e)=>ChangeAppearance(true,null,dlgDark.IsChecked==true);
+        DockPanel.SetDock(dlgDark,Dock.Right);
+        darkRow.Children.Add(dlgDark);
+        darkRow.Children.Add(new TextBlock{Text="深色模式",FontSize=13.5,FontWeight=FontWeights.SemiBold,VerticalAlignment=VerticalAlignment.Center});
+        appearBody.Children.Add(darkRow);
+        rootPanel.Children.Add(card(appearBody));
+
+        // 2. 启动与后台
+        rootPanel.Children.Add(secTitle("启动与后台"));
+        var bootBody=new StackPanel();
+
+        var autoStartRow=new DockPanel();
+        var autoStartChk=new CheckBox{Style=switchStyle,IsChecked=Autostart.IsEnabled(),VerticalAlignment=VerticalAlignment.Top,Margin=new Thickness(10,2,0,0)};
+        var autoStartHint=new TextBlock{
+            Text="登录 Windows 时静默最小化到系统托盘，持续后台显卡监控。",
+            FontSize=12,TextWrapping=TextWrapping.Wrap,Margin=new Thickness(0,3,0,0)
+        };
+        autoStartHint.SetResourceReference(TextBlock.ForegroundProperty,"Muted");
+        autoStartChk.Click+=(s,e)=>{
+            bool want=autoStartChk.IsChecked==true;
+            try{
+                Autostart.SetEnabled(want);
+                Status(want?"已开启开机自启（登录后将静默最小化到系统托盘）。":"已关闭开机自启。");
+            }catch(Exception ex){
+                autoStartChk.IsChecked=!want;
+                Alert("设置开机自启失败："+ex.Message);
+            }
+        };
+        DockPanel.SetDock(autoStartChk,Dock.Right);
+        autoStartRow.Children.Add(autoStartChk);
+        var autoStartText=new StackPanel();
+        autoStartText.Children.Add(new TextBlock{Text="开机自动启动",FontSize=13.5,FontWeight=FontWeights.SemiBold});
+        autoStartText.Children.Add(autoStartHint);
+        autoStartRow.Children.Add(autoStartText);
+        bootBody.Children.Add(autoStartRow);
+
+        bootBody.Children.Add(divider());
+
+        var resumeRow=new DockPanel();
+        var resumeChk=new CheckBox{Style=switchStyle,IsChecked=autoResumeEnabled,VerticalAlignment=VerticalAlignment.Top,Margin=new Thickness(10,2,0,0)};
+        var resumeHint=new TextBlock{
+            Text="仅恢复关机、重启或异常退出中断且未过期的授权（原连接码直接复用）；手动「撤销」或「彻底退出」不会恢复。",
+            FontSize=12,TextWrapping=TextWrapping.Wrap,Margin=new Thickness(0,3,0,0)
+        };
+        resumeHint.SetResourceReference(TextBlock.ForegroundProperty,"Muted");
+        resumeChk.Click+=(s,e)=>{
+            bool want=resumeChk.IsChecked==true;
+            autoResumeEnabled=want;
+            try{
+                Send(new{op="set_settings",auto_resume=want});
+                Status(want?"已开启「启动时自动恢复未关闭的授权」（仅限未过期且非手动关闭的授权）。":"已关闭启动时自动恢复授权。");
+            }catch(Exception ex){
+                autoResumeEnabled=!want;
+                resumeChk.IsChecked=!want;
+                Alert("保存设置失败："+ex.Message);
+            }
+        };
+        DockPanel.SetDock(resumeChk,Dock.Right);
+        resumeRow.Children.Add(resumeChk);
+        var resumeText=new StackPanel();
+        resumeText.Children.Add(new TextBlock{Text="启动时自动恢复未关闭的授权",FontSize=13.5,FontWeight=FontWeights.SemiBold});
+        resumeText.Children.Add(resumeHint);
+        resumeRow.Children.Add(resumeText);
+        bootBody.Children.Add(resumeRow);
+        rootPanel.Children.Add(card(bootBody));
+
+        // 3. 快捷与关于
+        rootPanel.Children.Add(secTitle("快捷与关于"));
+        var aboutBody=new StackPanel();
+
+        var shareRow=new DockPanel();
+        var shareBtn=new Button{Content="打开控制台 ↗",Style=btnStyle,Height=30,Padding=new Thickness(12,0,12,0),FontSize=12.5,VerticalAlignment=VerticalAlignment.Center};
+        shareBtn.Click+=(s,e)=>OpenUrl(TailscaleShareUrl());
+        DockPanel.SetDock(shareBtn,Dock.Right);
+        shareRow.Children.Add(shareBtn);
+        var shareText=new StackPanel{VerticalAlignment=VerticalAlignment.Center};
+        shareText.Children.Add(new TextBlock{Text="分享本机（Tailscale）",FontSize=13.5,FontWeight=FontWeights.SemiBold});
+        var shareSub=new TextBlock{Text="事前锁单机或作为 EasyTier 备用通道时使用",FontSize=12,Margin=new Thickness(0,2,10,0)};
+        shareSub.SetResourceReference(TextBlock.ForegroundProperty,"Muted");
+        shareText.Children.Add(shareSub);
+        shareRow.Children.Add(shareText);
+        aboutBody.Children.Add(shareRow);
+
+        aboutBody.Children.Add(divider());
+
+        var updRow=new DockPanel();
+        var updBtn=new Button{Content="检查更新",Style=btnStyle,Height=30,Padding=new Thickness(12,0,12,0),FontSize=12.5,VerticalAlignment=VerticalAlignment.Center};
+        updBtn.Click+=(s,e)=>CheckUpdateManual();
+        DockPanel.SetDock(updBtn,Dock.Right);
+        updRow.Children.Add(updBtn);
+        var updText=new StackPanel{VerticalAlignment=VerticalAlignment.Center};
+        updText.Children.Add(new TextBlock{Text="版本更新",FontSize=13.5,FontWeight=FontWeights.SemiBold});
+        var updSub=new TextBlock{Text=updateStatusText,FontSize=12,Margin=new Thickness(0,2,10,0)};
+        updSub.SetResourceReference(TextBlock.ForegroundProperty,"Muted");
+        updText.Children.Add(updSub);
+        updRow.Children.Add(updText);
+        aboutBody.Children.Add(updRow);
+
+        aboutBody.Children.Add(divider());
+
+        var ghRow=new DockPanel();
+        var ghBtn=new Button{Content="GitHub ↗",Style=btnStyle,Height=30,Padding=new Thickness(12,0,12,0),FontSize=12.5,VerticalAlignment=VerticalAlignment.Center};
+        ghBtn.Click+=(s,e)=>OpenUrl("https://github.com/"+AppPaths.GitHubRepo);
+        DockPanel.SetDock(ghBtn,Dock.Right);
+        ghRow.Children.Add(ghBtn);
+        var ghText=new StackPanel{VerticalAlignment=VerticalAlignment.Center};
+        ghText.Children.Add(new TextBlock{Text="开源主页",FontSize=13.5,FontWeight=FontWeights.SemiBold});
+        var ghSub=new TextBlock{Text=AppPaths.GitHubRepo,FontSize=12,Margin=new Thickness(0,2,10,0)};
+        ghSub.SetResourceReference(TextBlock.ForegroundProperty,"Muted");
+        ghText.Children.Add(ghSub);
+        ghRow.Children.Add(ghText);
+        aboutBody.Children.Add(ghRow);
+        rootPanel.Children.Add(card(aboutBody));
+
+        var footer=new StackPanel{Orientation=Orientation.Horizontal,HorizontalAlignment=HorizontalAlignment.Right,Margin=new Thickness(0,16,0,0)};
+        var doneBtn=new Button{Content="完成",IsCancel=true,Style=(Style)w.FindResource("primary"),MinWidth=84,Height=34};
+        footer.Children.Add(doneBtn);
+        rootPanel.Children.Add(footer);
+        dialog.Content=rootPanel;
+
+        Action syncDlg=()=>{
+            Appearance.Frame(dialog);
+            foreach(var kv in hueBtns)kv.Value.IsChecked=(Appearance.Hue==kv.Key);
+            dlgDark.IsChecked=Appearance.Dark;
+            resumeChk.IsChecked=autoResumeEnabled;
+            updSub.Text=updateStatusText;
+            bool hasUpd=latestUpdate!=null&&latestUpdate.ContainsKey("has_update")&&Convert.ToBoolean(latestUpdate["has_update"]);
+            updSub.SetResourceReference(TextBlock.ForegroundProperty,hasUpd?(updateForced?"Danger":"Link"):"Muted");
+            updBtn.Content=updateDownloading?"下载中…":hasUpd?"查看并更新":"检查更新";
+            updBtn.IsEnabled=!updateDownloading;
+        };
+        syncDlg();
+        refreshSettingsDialog=syncDlg;
+        dialog.Closed+=(s,e)=>{if(refreshSettingsDialog==syncDlg)refreshSettingsDialog=null;};
+        dialog.ShowDialog();
     }
     string Find(string mask){return Directory.GetFiles(root,mask).First();}
     void Locate(string path){if(!File.Exists(path))throw new IOException("文件不存在，请检查授权是否已经结束。"); Process.Start("explorer.exe","/select,\""+path+"\"");}
@@ -271,10 +550,7 @@ public class Desk {
     static void OpenUrl(string url){Process.Start(new ProcessStartInfo(url){UseShellExecute=true});}
     void Copy(string text,string message){SafeClipboard.CopyText(w,text,Status,message,"复制内容");}
     HostConfig FindHost(string id){return hosts.FirstOrDefault(h=>h.Id==id);}
-    HostConfig SelectedTargetHost(){
-        var item=E<ComboBox>("Target").SelectedItem as ComboBoxItem;
-        return item==null?null:FindHost(Convert.ToString(item.Tag));
-    }
+    HostConfig SelectedTargetHost(){return FindHost(selectedTargetId);}
     string TargetName(){var h=SelectedTargetHost();return h==null?"":h.Id;}
 
     public Desk() {
@@ -285,15 +561,13 @@ public class Desk {
         w.Height=Math.Min(w.Height,w.MaxHeight);
         w.Width=Math.Min(w.Width,SystemParameters.WorkArea.Width);
         w.SourceInitialized+=(s,e)=>Appearance.Frame(w);
-        E<RadioButton>(Appearance.Hue).IsChecked=true;
         E<CheckBox>("Dark").IsChecked=Appearance.Dark;
-        foreach(string id in new[]{"Blue","Orange","Purple"})E<RadioButton>(id).Click+=(s,e)=>ChangeAppearance(true);
         E<CheckBox>("Dark").Click+=(s,e)=>ChangeAppearance(true);
         files=new FileDesk(w);
         E<ContentControl>("FilesHost").Content=files.View;
         monitor=new MonitorDesk(w);
         E<ContentControl>("MonitorHost").Content=monitor.View;
-        hostsDesk=new HostsDesk(w, Send);
+        hostsDesk=new HostsDesk(w, Send, hostId => Edit(true, null, hostId));
         E<ContentControl>("HostsHost").Content=hostsDesk.View;
         borrowerDesk=new BorrowerDesk(w, Send, Status, ()=>OpenTutorial("borrower"));
         E<ContentControl>("BorrowerHost").Content=borrowerDesk.View;
@@ -324,15 +598,13 @@ public class Desk {
         w.IsVisibleChanged+=(s,e)=>{if(monitor!=null)monitor.SetVisible(w.IsVisible);};
         w.LocationChanged+=(s,e)=>{if(monitor!=null)monitor.NotifyMoved();};
         Btn("Create").IsEnabled=false;
-        Txt("UpdateBtnText").Text="v"+AppPaths.AppVersion+" · 检查更新";
+        UpdateVersionBadge();
         E<CheckBox>("Forever").Click+=(s,e)=>Enable();
         On("GoHosts",()=>{E<RadioButton>("HostsTab").IsChecked=true;Page();});
         On("GoBorrower",()=>{E<RadioButton>("BorrowerTab").IsChecked=true;Page();});
         On("GoGuide",()=>OpenTutorial(hosts.Count==0?"provider":"provider"));
-        On("OpenGuideBtn",()=>OpenTutorial("provider"));
+        On("SettingsBtn",OpenSettingsDialog);
         On("OpenShareGuide",()=>{if(onboarding!=null)onboarding.OpenAt("tailscale_share",0,true);});
-        On("OpenGitHubBtn",()=>OpenUrl("https://github.com/"+AppPaths.GitHubRepo));
-        On("UpdateBtn",CheckUpdateManual);
         On("Adjust",OpenAdjust);
         On("AdjustGpus",OpenGpuAdjust);
         On("BackupChannelBtn",OpenBackupChannel);
@@ -350,7 +622,6 @@ public class Desk {
         On("ApplyGpuAdjust",ApplyGpuAdjust);
         Box("ExtraMinutes").TextChanged+=(s,e)=>EstimateChange();
         E<CheckBox>("AdjustForever").Click+=(s,e)=>EstimateChange();
-        On("ShareLink",()=>{ClearShareSpotlight();OpenUrl(TailscaleShareUrl());});
         On("OpenShare",()=>OpenUrl(TailscaleShareUrl()));
         On("RefreshPeers",LoadPeers);
         On("RenamePeer",RenameSelectedPeer);
@@ -359,9 +630,30 @@ public class Desk {
         On("SetCustomRelay",EditCustomRelay);
         On("EtUnbindBtn",UnbindEasyTierDevice);
         On("EtToggleLockBtn",ToggleEasyTierLock);
+        On("GpuAllBtn",()=>{
+            foreach(var cb in E<WrapPanel>("GpuPanel").Children.OfType<CheckBox>())cb.IsChecked=true;
+            Enable();
+        });
+        On("GpuOneBtn",()=>{
+            var cbs=E<WrapPanel>("GpuPanel").Children.OfType<CheckBox>().ToList();
+            for(int i=0;i<cbs.Count;i++)cbs[i].IsChecked=(i==0);
+            Enable();
+        });
         On("Create",()=>Edit(true));
         On("Reopen",OpenReopen);
         On("Cancel",()=>{Send(new {op="cancel"}); Edit(false);});
+        On("CancelTop",()=>{Send(new {op="cancel"}); Edit(false);});
+        On("EditLeaseMeta",EditSelectedLeaseMeta);
+        On("RenameLeaseDevice",RenameSelectedLeaseDevice);
+        w.PreviewKeyDown+=(s,e)=>{
+            if(e.Key==Key.Escape&&editing
+               &&E<FrameworkElement>("OnboardingOverlay").Visibility!=Visibility.Visible
+               &&E<FrameworkElement>("SpotlightLayer").Visibility!=Visibility.Visible){
+                Send(new {op="cancel"});
+                Edit(false);
+                e.Handled=true;
+            }
+        };
         On("Confirm",Grant);
         On("CopyCode",()=>RequestCode("copy"));
         On("SavedCode",()=>RequestCode("copy"));
@@ -377,7 +669,6 @@ public class Desk {
         Box("Purpose").TextChanged+=(s,e)=>{Show("PurposeHint",Box("Purpose").Text.Length==0); Enable();};
         Box("LanPeer").TextChanged+=(s,e)=>Enable();
         foreach(string id in new[]{"MemoryQuota","CpuQuota"})E<ComboBox>(id).SelectionChanged+=(s,e)=>Enable();
-        E<ComboBox>("Target").SelectionChanged+=(s,e)=>{if(!rebuildingTargets)TargetChanged();};
         E<RadioButton>("ModeEasyTier").Checked+=(s,e)=>ModeChanged();
         E<RadioButton>("ModeTailscale").Checked+=(s,e)=>ModeChanged();
         E<RadioButton>("ModeLan").Checked+=(s,e)=>ModeChanged();
@@ -389,7 +680,7 @@ public class Desk {
         timer.Tick+=(s,e)=>{if(!w.IsVisible)return;if(editing)Enable();else {Clock();EstimateChange();}};
         timer.Start();
         w.Closing+=(s,e)=>{
-            if(failed)return;
+            if(failed||sessionEnding||(tray!=null&&tray.IsSessionEnding))return;
             if(!quitting&&tray!=null&&tray.HideInstead(e))return;
             if(files.Working){e.Cancel=true;Alert("文件操作尚未完成。可在授权详情中单独撤销授权。");return;}
             if(quitting)return;
@@ -403,29 +694,68 @@ public class Desk {
             }
             else if(rows.Any(r=>!r.Closed)&&!Ask("组机状态待核实。退出后，下次启动会重试收回。确认退出？"))e.Cancel=true;
         };
-        w.Closed+=(s,e)=>{quitting=true;timer.Stop();files.Stop();if(monitor!=null)monitor.Stop();if(proc!=null&&!proc.HasExited)try{Send(new{op="quit"});}catch{}};
+        w.Closed+=(s,e)=>{
+            SendQuit(sessionEnding?"system_shutdown":"exit",sessionEnding?3000:0);
+            if(Application.Current!=null)try{Application.Current.Shutdown();}catch{}
+        };
     }
 
-    void RebuildTargetDropdown(string preferId=null){
-        var combo=E<ComboBox>("Target");
-        string keep=preferId??TargetName();
+    static string HostGpuSig(HostConfig h){
+        if(h==null)return "";
+        return h.Id+"|"+string.Join(",",h.EnabledGpus)+"|"+string.Join(",",h.Inventory.Select(g=>g.Index+"="+g.Name+":"+g.MemMib));
+    }
+
+    void RebuildTargetPills(string preferId=null){
+        var panel=E<WrapPanel>("TargetPills");
+        string keep=!string.IsNullOrEmpty(preferId)?preferId:selectedTargetId;
+        HostConfig chosen=hosts.FirstOrDefault(h=>h.Id==keep&&(reopening!=""||available.Contains(h.Id)))
+            ??hosts.FirstOrDefault(h=>available.Contains(h.Id))
+            ??hosts.FirstOrDefault();
+        selectedTargetId=chosen==null?"":chosen.Id;
         rebuildingTargets=true;
         try{
-            combo.Items.Clear();
-            foreach(var h in hosts){
-                var item=new ComboBoxItem{Tag=h.Id,Content=h.DropdownLabel,IsEnabled=available.Contains(h.Id),Opacity=available.Contains(h.Id)?1:.45};
-                combo.Items.Add(item);
+            panel.Children.Clear();
+            foreach(var host in hosts){
+                var h=host;
+                bool avail=available.Contains(h.Id);
+                bool active=h.Id==selectedTargetId;
+                string gcnt=h.EnabledGpus.Count<h.GpuCount?(h.EnabledGpus.Count+"/"+h.GpuCount+"卡"):(h.EnabledGpus.Count+"卡");
+                var rb=new RadioButton{
+                    GroupName="EditHost",
+                    Height=31,
+                    Content=h.Label+"  ("+gcnt+")"+(avail?"":" · 占用中"),
+                    IsChecked=active,
+                    IsEnabled=reopening==""&&avail,
+                    Opacity=avail?1:.45,
+                    Margin=new Thickness(0,0,4,2),
+                    ToolTip=h.DropdownLabel
+                };
+                rb.Checked+=(s,e)=>{
+                    if(rebuildingTargets)return;
+                    selectedTargetId=h.Id;
+                    UpdateTargetHeader(h);
+                    TargetChanged();
+                };
+                panel.Children.Add(rb);
             }
-            var chosen=combo.Items.OfType<ComboBoxItem>().FirstOrDefault(i=>Convert.ToString(i.Tag)==keep)
-                ??combo.Items.OfType<ComboBoxItem>().FirstOrDefault(i=>i.IsEnabled)
-                ??combo.Items.OfType<ComboBoxItem>().FirstOrDefault();
-            combo.SelectedItem=chosen;
+            var wrap=E<FrameworkElement>("TargetPillsWrap");
+            wrap.IsEnabled=reopening=="";
+            wrap.Opacity=reopening==""?1:.75;
+            UpdateTargetHeader(chosen);
         }finally{rebuildingTargets=false;}
+    }
+
+    void UpdateTargetHeader(HostConfig h){
+        Txt("TargetCountBadge").Text=reopening!=""?"（沿用原主机）":(hosts.Count>1?("共 "+hosts.Count+" 台，点击切换"):"共 "+hosts.Count+" 台");
+        Txt("TargetMeta").Text=h==null?"":("TCP "+h.Port+(string.IsNullOrEmpty(h.SshHost)?"":("  ·  SSH "+h.SshHost)));
     }
 
     void RebuildEditorGpus(HostConfig h, HashSet<int> prechecked=null){
         var panel=E<WrapPanel>("GpuPanel");
         panel.Children.Clear();
+        lastEditorGpuSig=HostGpuSig(h);
+        Txt("GpuTitle").Text=h==null?"显卡权限   ·   可多选":("显卡权限   ·   "+h.Label+"（开放 "+h.EnabledGpus.Count+" 卡，可多选）");
+        Show("GpuQuickBar",h!=null&&h.EnabledGpus.Count>=2);
         if(h==null)return;
         var pool=h.EnabledGpus;
         for(int k=0;k<pool.Count;k++){
@@ -496,7 +826,8 @@ public class Desk {
             ShowUpdateDialog(latestUpdate);
             return;
         }
-        Txt("UpdateBtnText").Text="正在检查更新…";
+        updateStatusText="正在检查更新…";
+        UpdateVersionBadge();
         Send(new {op="check_update",manual=true});
     }
 
@@ -524,11 +855,12 @@ public class Desk {
         if(!string.IsNullOrEmpty(url)){
             if(Appearance.Prompt(w,title,body.ToString(),"下载并安装更新",force)){
                 if(rows.Count(r=>r.Live)>0){
-                    Alert("当前有生效中的授权，为避免中断对方任务，请先在「授权详情」中结束所有活跃授权，再点击左下角版本号立即升级。");
+                    Alert("当前有生效中的授权，为避免中断对方任务，请先在「授权详情」中结束所有活跃授权，再点击左下角「设置 → 版本更新」立即升级。");
                     return;
                 }
                 updateDownloading=true;
-                Txt("UpdateBtnText").Text="正在下载 v"+latest+"…";
+                updateStatusText="正在下载 v"+latest+"…";
+                UpdateVersionBadge();
                 Status("正在下载安装包到 data\\updates\\ 并校验 SHA256…");
                 Send(new {op="download_update",url=url,filename=fname,sha256=sha});
             }
@@ -539,7 +871,7 @@ public class Desk {
         }
     }
 
-    void Edit(bool yes,Row previous=null){
+    void Edit(bool yes,Row previous=null,string preferHostId=null){
         CloseAdjust();
         CloseGpuAdjust();
         CloseBackup();
@@ -568,25 +900,30 @@ public class Desk {
             Show("LanPanel",prevMode=="lan"&&previous==null);
         }finally{modeSwitching=false;}
         E<RadioButton>("AuthTab").IsChecked=true;Page();
-        E<CheckBox>("Forever").IsChecked=false; E<ScrollViewer>("Workspace").ScrollToTop();
+        E<CheckBox>("Forever").IsChecked=false;
         foreach(string id in new[]{"Query","Records","Filters"})E<FrameworkElement>(id).IsEnabled=!yes;
-        Show("Create",!yes);Show("Editor",yes);
+        Show("Create",!yes);Show("CancelTop",yes);Show("Editor",yes);
         Box("Who").Clear();Box("Minutes").Text="120";Box("Purpose").Clear();Box("LanPeer").Clear();
         E<ComboBox>("MemoryQuota").SelectedIndex=2;E<ComboBox>("CpuQuota").SelectedIndex=2;
-        var target=E<ComboBox>("Target");
-        target.IsEnabled=previous==null;
-        RebuildTargetDropdown(previous==null?null:previous.Target);
+        string wantHost=previous!=null?previous.Target:
+            (!string.IsNullOrEmpty(preferHostId)?preferHostId:
+            (!string.IsNullOrEmpty(pendingNewHostId)&&available.Contains(pendingNewHostId)?pendingNewHostId:null));
+        if(yes&&previous==null)pendingNewHostId="";
+        RebuildTargetPills(wantHost);
         TargetChanged();
         E<RadioButton>("Personal").IsChecked=true;
         if(yes){
-            Show("Details",false);Show("Empty",false);Show("PeerFields",previous==null);
+            Show("Details",false);Show("Empty",false);Show("PeerFields",previous==null);Show("ReopenBanner",previous!=null);
             Txt("Heading").Text=previous==null?"新建授权":"再次开通";
-            Txt("RequestGuide").Text=previous==null
-                ?"选定设备点「确认开通」，默认生成防篡改加密连接码并自动复制到剪贴板，发给对方一键导入即可。":
-                "沿用原连接码与 SSH 别名。确认后开启新的使用时段，对方无需重新导入。";
-            Status("选定设备与卡后点「确认开通」，将自动复制加密连接码。");
+            Txt("RequestGuide").Text="沿用原连接码与 SSH 别名。确认后开启新的使用时段，对方无需重新导入。";
+            Status("选定主机与显卡后点「确认开通」，将自动复制加密连接码。");
             if(previous==null){LoadEasyTierInfo(false);LoadPeers();ModeChanged();}
             Enable();
+            E<ScrollViewer>("Workspace").ScrollToTop();
+            w.Dispatcher.BeginInvoke(DispatcherPriority.Loaded,new Action(()=>{
+                var sv=E<ScrollViewer>("Workspace");
+                if(sv!=null)sv.ScrollToTop();
+            }));
         }
         else {Filter();Status("仅管理本机创建的授权");}
     }
@@ -730,6 +1067,55 @@ public class Desk {
         Status(next==""?"已清除该设备别名。":"已保存设备别名：「"+next+"」（保存在 data\\device_aliases.json）。");
     }
 
+    void RenameSelectedLeaseDevice(){
+        Row r=selected;
+        if(r==null||r.Archived||!r.CanRenameDevice)return;
+        string curAlias=r.DeviceAlias;
+        string info="当前设备："+r.Device+"\n别名仅保存在本地 data\\device_aliases.json（清空可恢复默认设备名）。";
+        string next=Appearance.AskText(w,"修改设备别名",info,string.IsNullOrEmpty(curAlias)?r.Who:curAlias,"保存别名",32,!string.IsNullOrEmpty(curAlias));
+        if(next==null)return;
+        Send(new {op="set_device_alias",unit=r.Id,alias=next});
+        Status(next==""?"已清除该设备别名。":"已保存设备别名：「"+next+"」。");
+    }
+
+    void EditSelectedLeaseMeta(){
+        Row r=selected;
+        if(r==null||r.Archived)return;
+        var dlg=new Window{
+            Title="编辑授权备注",Owner=w,ShowInTaskbar=false,WindowStartupLocation=WindowStartupLocation.CenterOwner,
+            SizeToContent=SizeToContent.Height,Width=440,ResizeMode=ResizeMode.NoResize,
+            Background=Appearance.Paint("Surface"),Foreground=Appearance.Paint("Ink"),
+            FontFamily=w.FontFamily,FontSize=13.5
+        };
+        dlg.SourceInitialized+=(s,e)=>Appearance.Frame(dlg);
+        var root=new StackPanel{Margin=new Thickness(24,20,24,20)};
+        root.Children.Add(new TextBlock{Text="编辑使用人 / 用途备注",FontSize=17,FontWeight=FontWeights.SemiBold});
+        root.Children.Add(new TextBlock{Text=r.HostLabel+"   ·   "+r.Id+"（仅更新本地显示记录，不影响运行中的连接）",Foreground=Appearance.Paint("Muted"),FontSize=12,TextWrapping=TextWrapping.Wrap,Margin=new Thickness(0,5,0,14)});
+        root.Children.Add(new TextBlock{Text="使用人 / 备注名（1-32 字）",FontWeight=FontWeights.SemiBold,Margin=new Thickness(0,0,0,5)});
+        var tbWho=new TextBox{Text=r.Who??"",MaxLength=32,Height=36,Margin=new Thickness(0,0,0,12)};
+        root.Children.Add(tbWho);
+        root.Children.Add(new TextBlock{Text="用途说明（可选，最多 100 字）",FontWeight=FontWeights.SemiBold,Margin=new Thickness(0,0,0,5)});
+        var tbPurp=new TextBox{Text=r.Purpose??"",MaxLength=100,Height=36,Margin=new Thickness(0,0,0,16)};
+        root.Children.Add(tbPurp);
+        var btns=new StackPanel{Orientation=Orientation.Horizontal,HorizontalAlignment=HorizontalAlignment.Right};
+        var cancel=new Button{Content="取消",IsCancel=true,Style=(Style)w.FindResource(typeof(Button)),MinWidth=74,Margin=new Thickness(0,0,10,0)};
+        var save=new Button{Content="保存",IsDefault=true,Style=(Style)w.FindResource("primary"),MinWidth=86};
+        save.Click+=(s,e)=>{
+            if(string.IsNullOrWhiteSpace(tbWho.Text)){
+                Appearance.Prompt(dlg,"提示","使用人 / 备注名不能为空。");
+                return;
+            }
+            dlg.DialogResult=true;
+        };
+        btns.Children.Add(cancel);btns.Children.Add(save);
+        root.Children.Add(btns);
+        dlg.Content=root;
+        dlg.Loaded+=(s,e)=>{tbWho.Focus();tbWho.SelectAll();};
+        if(dlg.ShowDialog()==true){
+            Send(new {op="rename_lease",unit=r.Id,who=tbWho.Text.Trim(),purpose=tbPurp.Text.Trim()});
+        }
+    }
+
     void PeerDeviceChanged(){
         if(modeSwitching||!editing||SelectedNetMode()!="tailscale")return;
         var item=E<ComboBox>("PeerDevice").SelectedItem as ComboBoxItem;
@@ -763,7 +1149,18 @@ public class Desk {
     }
 
     void Availability(){
-        RebuildTargetDropdown();
+        string prevHost=selectedTargetId;
+        RebuildTargetPills();
+        if(editing){
+            var cur=SelectedTargetHost();
+            string sig=HostGpuSig(cur);
+            if(prevHost!=selectedTargetId){
+                TargetChanged();
+            }else if(sig!=lastEditorGpuSig){
+                var checkedGpus=new HashSet<int>(E<WrapPanel>("GpuPanel").Children.OfType<CheckBox>().Where(c=>c.IsChecked==true).Select(c=>(int)c.Tag));
+                RebuildEditorGpus(cur,checkedGpus.Count>0?checkedGpus:null);
+            }
+        }
         var busyHosts=hosts.Where(h=>!available.Contains(h.Id)).Select(h=>h.Label).ToList();
         string note=hosts.Count==0?"尚未配置主机，请先在「主机管理」扫描导入 SSH 服务器。":
             busyHosts.Count==hosts.Count?"所有已配置主机正由其他管理器实例负责。":
@@ -1123,6 +1520,9 @@ public class Desk {
         }
         Txt("Avatar").Text=StringInfo.GetNextTextElement(r.Who);
         Txt("Person").Text=r.Who+"   /   "+r.Role;Txt("Task").Text=r.HostLabel+"   /   "+r.Purpose;
+        Show("EditLeaseMeta",!r.Archived);
+        Show("RenameLeaseDevice",!r.Archived&&r.CanRenameDevice);
+        if(!r.Archived&&r.CanRenameDevice)Btn("RenameLeaseDevice").Content=string.IsNullOrEmpty(r.DeviceAlias)?"设别名":"改别名";
         Txt("State").Text=r.State;Txt("State").Foreground=r.Tone;
         E<System.Windows.Controls.Border>("Badge").Background=r.Tint;
         Txt("Duration").Text=r.Cards+"   ·   允许多任务   ·   "+(r.Unlimited?"无固定期限":"有效 "+r.Period)+(r.Revision>0?"   ·   已调整 "+r.Revision+" 次":"");
@@ -1253,8 +1653,14 @@ public class Desk {
          case "host_probe": if(hostsDesk!=null)hostsDesk.OnProbeResult(m); break;
          case "ssh_imported": if(hostsDesk!=null)hostsDesk.OnImported(m); break;
          case "host_refreshed": if(hostsDesk!=null)hostsDesk.OnRefreshed(m); break;
-         case "host_saved": if(hostsDesk!=null)hostsDesk.OnSaved(m); break;
+         case "host_saved":
+            string savedHid=DictStr(m,"id");
+            if(!string.IsNullOrEmpty(savedHid))pendingNewHostId=savedHid;
+            if(hostsDesk!=null)hostsDesk.OnSaved(m);
+            break;
          case "host_deleted": if(hostsDesk!=null)hostsDesk.OnDeleted(m); break;
+         case "remote_dirs": if(hostsDesk!=null)hostsDesk.OnRemoteDirs(m); break;
+         case "lease_renamed": Status("已更新授权使用人 / 备注。"); break;
          case "borrower_status":
             if(borrowerDesk!=null)borrowerDesk.OnStatus(m);
             if(monitor!=null&&m.ContainsKey("links")&&m["links"] is object[])monitor.SetBorrowerLinks(((object[])m["links"]).OfType<D>().ToList());
@@ -1275,7 +1681,8 @@ public class Desk {
             bool manual=m.ContainsKey("manual")&&Convert.ToBoolean(m["manual"]);
             string uerr=m.ContainsKey("error")?Convert.ToString(m["error"]):"";
             if(!string.IsNullOrEmpty(uerr)){
-                Txt("UpdateBtnText").Text="v"+AppPaths.AppVersion+" · 检查更新";
+                updateStatusText="v"+AppPaths.AppVersion+" · 检查更新";
+                UpdateVersionBadge();
                 if(manual)Alert("未能检查更新："+uerr+"\n\n也可前往 GitHub Releases 页面手动查看。");
                 break;
             }
@@ -1285,14 +1692,15 @@ public class Desk {
             if(hasUpd){
                 latestUpdate=m;
                 updateForced=isForce;
-                Txt("UpdateBtnText").Text=(isForce?"必须更新 → v":"发现新版本 v")+lat;
-                Txt("UpdateBtnText").Foreground=Appearance.Paint(isForce?"Danger":"Link");
+                updateStatusText=(isForce?"必须更新 → v":"发现新版本 v")+lat;
+                UpdateVersionBadge();
                 Filter();
                 if(manual||isForce)ShowUpdateDialog(m);
-                else Status("发现新版本 v"+lat+"，点击左下角可查看更新并保留 data\\ 覆盖升级。");
+                else Status("发现新版本 v"+lat+"，点击左下角「设置」可查看更新并保留 data\\ 覆盖升级。");
             }else{
                 latestUpdate=null;updateForced=false;
-                Txt("UpdateBtnText").Text="v"+AppPaths.AppVersion+" · 已是最新";
+                updateStatusText="v"+AppPaths.AppVersion+" · 已是最新";
+                UpdateVersionBadge();
                 if(manual&&Appearance.Prompt(w,"当前已是最新版本","当前 v"+AppPaths.AppVersion+" 已与 GitHub manifest.json 最新版本一致。\n\n如需查看源码、更新说明或手动下载，可前往 GitHub 官方主页：","打开 GitHub 主页")){
                     OpenUrl("https://github.com/"+AppPaths.GitHubRepo);
                 }
@@ -1302,7 +1710,8 @@ public class Desk {
             updateDownloading=false;
             string dlErr=m.ContainsKey("error")?Convert.ToString(m["error"]):"";
             if(!string.IsNullOrEmpty(dlErr)){
-                Txt("UpdateBtnText").Text="v"+AppPaths.AppVersion+" · 重试更新";
+                updateStatusText="v"+AppPaths.AppVersion+" · 重试更新";
+                UpdateVersionBadge();
                 Alert("下载更新失败："+dlErr);
                 break;
             }
@@ -1394,8 +1803,20 @@ public class Desk {
                 PeerDeviceChanged();
             }
             Enable();break;
+         case "settings":
+            if(m.ContainsKey("settings")&&m["settings"] is D){
+                var st=(D)m["settings"];
+                autoResumeEnabled=st.ContainsKey("auto_resume")&&Convert.ToBoolean(st["auto_resume"]);
+                if(refreshSettingsDialog!=null)refreshSettingsDialog();
+            }
+            break;
          case "state":
             busy=(bool)m["busy"];waiting=false;
+            if(m.ContainsKey("settings")&&m["settings"] is D){
+                var st=(D)m["settings"];
+                autoResumeEnabled=st.ContainsKey("auto_resume")&&Convert.ToBoolean(st["auto_resume"]);
+                if(refreshSettingsDialog!=null)refreshSettingsDialog();
+            }
             if(m.ContainsKey("hosts")&&m["hosts"] is object[]){
                 hosts=((object[])m["hosts"]).OfType<D>().Select(HostConfig.FromDict).ToList();
             }
@@ -1408,6 +1829,11 @@ public class Desk {
             Availability();
             if(hostsDesk!=null)hostsDesk.SetHosts(hosts,ddir);
             if(monitor!=null)monitor.SetHosts(hosts);
+            if(openMonitorTarget!=null) {
+                string target=openMonitorTarget;
+                openMonitorTarget=null;
+                if(monitor.SelectHost(target)) E<RadioButton>("MonitorTab").IsChecked=true;
+            }
             rows=((object[])m["rows"]).Select(x=>new Row((D)x)).ToList();
             int liveCount=rows.Count(r=>r.Live);
             bool lost=rows.Any(r=>r.Live&&r.Raw.ContainsKey("keep_error")&&object.Equals(r.Raw["keep_error"],true));
@@ -1458,6 +1884,9 @@ public class Desk {
                 Status("✓ 已动态加绑备用通道，可复制新版双通道连接码发给对方原地升级。");
             }
             break;
+         case "resumed":
+            Status("启动已自动恢复未关闭的授权（原连接码直接复用）。");
+            break;
          case "live":
             Box("Query").Clear();E<RadioButton>("All").IsChecked=true;Filter((string)m["unit"]);
             if(selected!=null&&selected.Reused){
@@ -1478,7 +1907,7 @@ public class Desk {
         proc.OutputDataReceived+=(s,e)=>{if(!quitting)w.Dispatcher.BeginInvoke(new Action(()=>{try{Got(e.Data);}catch(Exception ex){Alert("界面操作出现异常（现有授权不受影响）：\n"+ex.Message);}}));};
         proc.Start();proc.BeginOutputReadLine();
     }
-    [STAThread] public static void Main(){
+    [STAThread] public static void Main(string[] args){
         try{
             using(var activation=TrayHost.First("MultiGPU")){
                 if(activation==null)return;
@@ -1492,9 +1921,24 @@ public class Desk {
                     }catch{}
                 };
                 ui=new Desk();
-                using(ui.tray=new TrayHost(ui.w,activation)){
-                    ui.w.Loaded+=(s,e)=>{if(ui.proc!=null)return;try{ui.Start();if(ui.onboarding!=null)ui.onboarding.ShowIfFirstRun();}catch(Exception ex){ui.Fatal(ex.Message);}};
-                    app.Run(ui.w);
+                bool startMinimized=args.Any(a=>string.Equals(a,"--minimized",StringComparison.OrdinalIgnoreCase)||string.Equals(a,"--autostart",StringComparison.OrdinalIgnoreCase));
+                for(int i=0;i+1<args.Length;i++){
+                    if(args[i]=="--monitor")ui.openMonitorTarget=args[i+1];
+                }
+                app.MainWindow=ui.w;
+                app.ShutdownMode=ShutdownMode.OnExplicitShutdown;
+                using(ui.tray=new TrayHost(ui.w,activation,ui.HandleSessionEnding)){
+                    if(startMinimized){
+                        app.Dispatcher.BeginInvoke(new Action(()=>{
+                            if(ui.proc!=null)return;
+                            try{ui.Start();}catch(Exception ex){ui.Fatal(ex.Message);}
+                        }));
+                        app.Run();
+                    }else{
+                        ui.w.Loaded+=(s,e)=>{if(ui.proc!=null)return;try{ui.Start();if(ui.onboarding!=null)ui.onboarding.ShowIfFirstRun();}catch(Exception ex){ui.Fatal(ex.Message);}};
+                        ui.w.Show();
+                        app.Run();
+                    }
                 }
             }
         }catch(Exception ex){MessageBox.Show(ex.ToString(),"GPU 共享管理器");}

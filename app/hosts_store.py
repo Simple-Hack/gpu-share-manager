@@ -57,6 +57,46 @@ def hosts_file() -> Path:
     return data_dir() / "hosts.json"
 
 
+DEFAULT_SETTINGS = {
+    "auto_resume": False,
+}
+
+
+def settings_file() -> Path:
+    return data_dir() / "settings.json"
+
+
+def load_settings() -> dict:
+    path = settings_file()
+    out = dict(DEFAULT_SETTINGS)
+    if not path.is_file():
+        return out
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8-sig"))
+    except Exception:
+        return out
+    if isinstance(raw, dict):
+        if "auto_resume" in raw:
+            out["auto_resume"] = bool(raw["auto_resume"])
+    return out
+
+
+def save_settings(patch: dict) -> dict:
+    cur = load_settings()
+    if isinstance(patch, dict):
+        if "auto_resume" in patch and patch["auto_resume"] is not None:
+            cur["auto_resume"] = bool(patch["auto_resume"])
+    path = settings_file()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"settings.{secrets.token_hex(4)}.tmp")
+    try:
+        tmp.write_text(json.dumps(cur, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        platform_compat.replace_file(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return cur
+
+
 def portable_ssh_config() -> Path:
     return data_dir() / "ssh_config"
 

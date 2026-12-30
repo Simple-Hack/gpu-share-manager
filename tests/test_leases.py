@@ -160,3 +160,93 @@ class LeaseTests(LocalCase):
             clock.monotonic.side_effect = [0, 26]
             with self.assertRaisesRegex(TimeoutError, "尚未确认"):
                 cli.cmd_daemon(args)
+
+    def _seed_resumable(self, unit, *, expires=None, resume_on_start=True, net_mode="easytier", backup_mode=""):
+        self.mgr.update(
+            unit,
+            state="待核实",
+            target="lab",
+            created=time.time() - 300,
+            expires=expires,
+            revision=0,
+            gpus="0",
+            memory=24,
+            cpu=8,
+            who="同学A",
+            purpose="训练",
+            role="外借",
+            net_mode=net_mode,
+            peer="10.144.20.1:24090" if net_mode == "easytier" else "192.168.1.50",
+            relay_ip="" if net_mode == "easytier" else "192.168.1.20",
+            port=24090,
+            public_key="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey",
+            profile_id="gpu-link-0123456789abcdef01234567",
+            sealed_code="sealed",
+            extra_dirs=[],
+            archived=False,
+            resume_on_start=resume_on_start,
+            backup_mode=backup_mode,
+            ts_backup_peer="100.64.0.9" if backup_mode == "tailscale" else "",
+        )
+
+    def test_auto_resume_disabled_by_default_closes_without_reopen(self):
+        self._seed_resumable(A, expires=None, resume_on_start=True)
+        with patch.object(leases, "audit", return_value={"closed": True}), \
+                patch.object(self.mgr, "grant") as grant_mock:
+            self.mgr.recover()
+            time.sleep(0.15)
+        self.assertEqual(self.mgr.rows[A]["state"], "已撤销")
+        self.assertFalse(self.mgr.rows[A]["resume_on_start"])
+        grant_mock.assert_not_called()
+
+    def test_auto_resume_reopens_unexpired_when_enabled_and_skips_expired_or_manual(self):
+        leases.hosts_store.save_settings({"auto_resume": True})
+        self.mgr._resume_retry_delays = (0,)
+        # A: unexpired & interrupted -> should auto-resume
+        self._seed_resumable(A, expires=time.time() + 3600, resume_on_start=True)
+        # B: already expired -> must NOT auto-resume
+        self._seed_resumable(B, expires=time.time() - 10, resume_on_start=True)
+        c_unit = "gpu-lease-cccccccccccccccc"
+        # C: manually closed / resume_on_start=False -> must NOT auto-resume
+        self._seed_resumable(c_unit, expires=None, resume_on_start=False)
+
+        called = []
+        done_ev = leases.threading.Event()
+
+        def fake_grant(*args, **kwargs):
+            called.append((args, kwargs))
+            if kwargs.get("on_live"):
+                kwargs["on_live"]("gpu-lease-dddddddddddddddd")
+            done_ev.set()
+
+        with patch.object(leases, "audit", return_value={"closed": True}), \
+                patch.object(self.mgr, "grant", side_effect=fake_grant):
+            self.mgr.recover()
+            self.assertTrue(done_ev.wait(timeout=3.0))
+        self.assertEqual(len(called), 1)
+        args, kwargs = called[0]
+        self.assertEqual(kwargs["source"], A)
+        self.assertTrue(kwargs["auto_resumed"])
+        self.assertFalse(kwargs["unlimited"])
+        self.assertGreaterEqual(args[3], 55)
+        self.assertEqual(self.mgr.rows[B]["state"], "已到期")
+        self.assertEqual(self.mgr.rows[c_unit]["state"], "已撤销")
+
+    def test_shutdown_preserve_for_resume_marks_live_but_skips_revoking(self):
+        self.record(A, "使用中")
+        self.record(B, "使用中")
+        self.mgr.sessions[B].stop.set()  # B was already manually revoking
+        self.mgr.shutdown(preserve_for_resume=True)
+        self.assertTrue(self.mgr.preserve_on_stop)
+        self.assertEqual(self.mgr.rows[A]["state"], "待核实")
+        self.assertTrue(self.mgr.rows[A]["resume_on_start"])
+        self.assertEqual(self.mgr.rows[B]["state"], "使用中")
+        self.assertFalse(self.mgr.rows[B].get("resume_on_start", False))
+
+    def test_settings_roundtrip_via_service_core(self):
+        self.assertFalse(self.core.get_settings()["auto_resume"])
+        res = self.core.update_settings({"auto_resume": True})
+        self.assertTrue(res["settings"]["auto_resume"])
+        self.assertTrue(self.core.get_state()["settings"]["auto_resume"])
+        res2 = self.core.update_settings({"auto_resume": False})
+        self.assertFalse(res2["settings"]["auto_resume"])

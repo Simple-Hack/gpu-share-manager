@@ -6,10 +6,11 @@ using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
 using System.Windows.Media;
+using Microsoft.Win32;
 using D = System.Collections.Generic.Dictionary<string, object>;
 
 public static class AppPaths {
-    public const string AppVersion = "1.0.0";
+    public const string AppVersion = "1.1.0";
     public const string GitHubRepo = "paperlark/gpu-share-manager";
     static string cachedPyExe;
     static string cachedPyPrefix;
@@ -149,6 +150,57 @@ public static class AppPaths {
         p.EnvironmentVariables["PYTHONUTF8"] = "1";
         p.EnvironmentVariables["GPU_MANAGER_DATA_DIR"] = DataDir;
         return p;
+    }
+}
+
+public static class Autostart {
+    const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+    const string ValueName = "GPUShareManager";
+
+    public static string CurrentExePath() {
+        try {
+            string loc = System.Reflection.Assembly.GetExecutingAssembly().Location;
+            if (!string.IsNullOrWhiteSpace(loc)) return Path.GetFullPath(loc);
+        } catch { }
+        return Path.GetFullPath(Path.Combine(AppPaths.AppDir, "GPU 共享管理器.exe"));
+    }
+
+    static string ExtractExePath(string raw) {
+        string s = (raw ?? "").Trim();
+        if (s.Length == 0) return "";
+        if (s[0] == '"') {
+            int end = s.IndexOf('"', 1);
+            if (end > 1) return s.Substring(1, end - 1);
+        }
+        int sp = s.IndexOf(' ');
+        return sp > 0 ? s.Substring(0, sp) : s;
+    }
+
+    public static bool IsEnabled() {
+        try {
+            using (RegistryKey key = Registry.CurrentUser.OpenSubKey(RunKey, false)) {
+                if (key == null) return false;
+                string raw = key.GetValue(ValueName, null) as string;
+                if (string.IsNullOrWhiteSpace(raw)) return false;
+                string regExe = ExtractExePath(raw);
+                if (string.IsNullOrWhiteSpace(regExe)) return false;
+                return string.Equals(Path.GetFullPath(regExe), CurrentExePath(), StringComparison.OrdinalIgnoreCase);
+            }
+        } catch {
+            return false;
+        }
+    }
+
+    public static void SetEnabled(bool enable) {
+        using (RegistryKey key = Registry.CurrentUser.OpenSubKey(RunKey, true) ?? Registry.CurrentUser.CreateSubKey(RunKey)) {
+            if (key == null) throw new InvalidOperationException("无法访问当前用户的开机启动注册表项。");
+            if (enable) {
+                string exe = CurrentExePath();
+                key.SetValue(ValueName, "\"" + exe + "\" --minimized", RegistryValueKind.String);
+            } else {
+                if (key.GetValue(ValueName, null) != null) key.DeleteValue(ValueName, false);
+            }
+        }
     }
 }
 

@@ -125,11 +125,18 @@ def main(argv=None) -> int:
         if cfg.get("data_dir"):
             os.environ.setdefault("GPU_MANAGER_DATA_DIR", str(cfg["data_dir"]))
         ts_fb = cfg.get("ts_fallback") if isinstance(cfg.get("ts_fallback"), dict) and cfg["ts_fallback"].get("host") else None
+        passive = os.environ.get("GPU_MANAGER_MONITOR_PASSIVE") == "1"
+        if passive:
+            # Background monitoring must never start or repair a stopped user tunnel.
+            st = easytier_engine.client_tunnel_status(alias)
+            if not st.get("running"):
+                return 2
         ts_id = easytier_engine.local_tailscale_self_id()
         try:
             wait_sec = 6.0 if ts_fb else 14.0
-            hs_sec = 7.0 if ts_fb else 24.0
-            st = easytier_engine.ensure_client_tunnel(alias, wait_ready=wait_sec)
+            hs_sec = 7.0 if ts_fb or passive else 24.0
+            if not passive:
+                st = easytier_engine.ensure_client_tunnel(alias, wait_ready=wait_sec)
             sock = _connect_and_handshake(alias, int(st["local_port"]), str(cfg["room_secret"]), timeout=hs_sec, ts_id=ts_id)
         except PermissionError:
             raise

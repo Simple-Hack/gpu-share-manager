@@ -898,3 +898,123 @@ def probe_ssh_host(ssh_host: str, ssh_config: str = "") -> dict:
         raise ValueError("远端探测失败：" + str(data["error"]))
 
     return _build_probed_host(data, host_id=ssh_host[:32], ssh_host=ssh_host, ssh_config=stored_cfg, transport="ssh")
+
+
+REMOTE_LIST_DIRS_TEMPLATE = r'''
+import base64, json, os
+from pathlib import Path
+
+raw = base64.b64decode(__PREFIX_B64__).decode("utf-8", errors="replace").strip()
+home = str(Path.home())
+if not raw or raw == "~":
+    raw = home.rstrip("/") + "/"
+elif raw.startswith("~/"):
+    raw = home.rstrip("/") + raw[1:]
+if not raw.startswith("/"):
+    raw = "/" + raw
+if raw.endswith("/"):
+    parent = "/" if raw == "/" else raw.rstrip("/")
+    needle = ""
+else:
+    parent = os.path.dirname(raw) or "/"
+    needle = os.path.basename(raw)
+show_hidden = needle.startswith(".")
+dirs = []
+complete = True
+err = ""
+try:
+    with os.scandir(parent) as it:
+        for ent in it:
+            name = ent.name
+            if not show_hidden and name.startswith("."):
+                continue
+            try:
+                if not ent.is_dir(follow_symlinks=True):
+                    continue
+            except OSError:
+                continue
+            full = ("/" + name) if parent == "/" else (parent + "/" + name)
+            dirs.append(full)
+            if len(dirs) > 200:
+                complete = False
+                break
+    if not complete and needle:
+        dirs = []
+        with os.scandir(parent) as it:
+            for ent in it:
+                name = ent.name
+                if not name.startswith(needle):
+                    continue
+                try:
+                    if not ent.is_dir(follow_symlinks=True):
+                        continue
+                except OSError:
+                    continue
+                full = ("/" + name) if parent == "/" else (parent + "/" + name)
+                dirs.append(full)
+                if len(dirs) >= 80:
+                    break
+    dirs.sort()
+except OSError as exc:
+    err = str(exc)
+print(json.dumps({"parent": parent, "home": home, "dirs": dirs, "complete": complete, "error": err}, ensure_ascii=True))
+'''
+
+
+def complete_remote_dirs(ssh_host: str, prefix: str = "/", ssh_config: str = "", transport: str = "ssh") -> dict:
+    """Read-only directory listing for remote (or local Linux) path autocomplete."""
+    import base64
+    raw_prefix = str(prefix or "").strip()
+    if any(ch in raw_prefix for ch in ("\x00", "\r", "\n")):
+        raise ValueError("路径包含非法字符。")
+    b64_lit = repr(base64.b64encode(raw_prefix.encode("utf-8")).decode("ascii"))
+    script = REMOTE_LIST_DIRS_TEMPLATE.replace("__PREFIX_B64__", b64_lit)
+
+    mode = str(transport or "ssh").strip().lower()
+    if mode == "local":
+        if platform_compat.IS_WINDOWS:
+            raise ValueError("本机模式仅支持 Linux。")
+        result = sp.run(
+            [platform_compat.local_python_exe(), "-IB", "-"],
+            input=script.encode("utf-8"),
+            stdout=sp.PIPE,
+            stderr=sp.PIPE,
+            timeout=6,
+            env=platform_compat.local_host_env(),
+        )
+    else:
+        ssh_host = (ssh_host or "").strip()
+        if not SSH_HOST_RE.fullmatch(ssh_host):
+            raise ValueError("请先填写有效的 SSH 别名后再使用路径补全。")
+        stored_cfg = store_ssh_config_path((ssh_config or "").strip())
+        resolved_cfg = resolve_ssh_config_path(stored_cfg)
+        ssh_bin = platform_compat.find_exe("ssh", "ssh")
+        cmd_base = [
+            ssh_bin, "-T", "-oBatchMode=yes", "-oForwardAgent=no",
+            "-oStrictHostKeyChecking=yes", "-oUpdateHostKeys=no",
+            "-oConnectTimeout=5", "-oClearAllForwardings=yes",
+        ]
+        if resolved_cfg:
+            if resolved_cfg.startswith("-") or not Path(resolved_cfg).is_file():
+                raise ValueError(f"找不到指定的 SSH 配置文件：{resolved_cfg}")
+            cmd_base.extend(["-F", resolved_cfg])
+        result = sp.run(
+            cmd_base + [ssh_host, "/usr/bin/python3 -IB -"],
+            input=script.encode("utf-8"),
+            stdout=sp.PIPE,
+            stderr=sp.PIPE,
+            timeout=8,
+            **platform_compat.sp_kwargs(),
+        )
+    if result.returncode != 0:
+        err = result.stderr.decode("utf-8", errors="replace").strip()
+        raise ValueError(f"无法读取远端目录：{err[:160] or '请检查 SSH 连通性。'}")
+    lines = result.stdout.decode("utf-8", errors="replace").splitlines()
+    data = json.loads(lines[-1]) if lines else {}
+    return {
+        "parent": str(data.get("parent") or "/"),
+        "home": str(data.get("home") or ""),
+        "dirs": list(data.get("dirs") or []),
+        "complete": bool(data.get("complete", True)),
+        "error": str(data.get("error") or ""),
+    }

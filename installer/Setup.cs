@@ -17,7 +17,7 @@ public static class InstallerProgram {
     public const string AppTitle = "GPU 共享管理器";
     public const string ExeName = "GPU 共享管理器.exe";
     public const string UninstallExeName = "uninstall.exe";
-    public const string AppVersion = "1.0.0";
+    public const string AppVersion = "1.1.0";
     const string UninstallRegPath = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\GPUShareManager";
 
     [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Auto)]
@@ -111,17 +111,38 @@ public static class InstallerProgram {
                              StringComparison.OrdinalIgnoreCase);
     }
 
-    static bool IsTargetRunning(string installDir) {
-        string targetExe = Path.GetFullPath(Path.Combine(installDir, ExeName));
-        if (!File.Exists(targetExe)) return false;
+    static bool IsFileLocked(string path) {
+        if (!File.Exists(path)) return false;
         try {
-            using (var fs = new FileStream(targetExe, FileMode.Open, FileAccess.ReadWrite, FileShare.Read | FileShare.Delete)) {
+            using (var fs = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.Read | FileShare.Delete)) {
                 return false;
             }
         } catch (IOException) {
             return true;
         } catch (UnauthorizedAccessException) {
             return true;
+        }
+    }
+
+    static bool IsTargetRunning(string installDir) {
+        string full = Path.GetFullPath(installDir);
+        return IsFileLocked(Path.Combine(full, ExeName))
+            || IsFileLocked(Path.Combine(full, "python", "python.exe"))
+            || IsFileLocked(Path.Combine(full, "easytier", "easytier-core.exe"));
+    }
+
+    static void DeleteDirWithRetry(string path) {
+        for (int i = 0; i < 16; i++) {
+            if (!Directory.Exists(path)) return;
+            try {
+                Directory.Delete(path, true);
+                return;
+            } catch (IOException) {
+                if (i == 15) throw;
+            } catch (UnauthorizedAccessException) {
+                if (i == 15) throw;
+            }
+            Thread.Sleep(250);
         }
     }
 
@@ -188,7 +209,7 @@ public static class InstallerProgram {
                     if (!File.Exists(Path.Combine(pyDir, "python.exe")) && Directory.EnumerateFileSystemEntries(pyDir).Any())
                         throw new InvalidOperationException("无法确认 python 目录属于旧版运行时，已停止升级。");
                     progress(8, "正在清理旧版内置 Python 运行时…");
-                    Directory.Delete(pyDir, true);
+                    DeleteDirWithRetry(pyDir);
                 }
                 int total = Math.Max(1, entries.Count);
                 int done = 0;

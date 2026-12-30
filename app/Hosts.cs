@@ -6,8 +6,11 @@ using System.Linq;
 using System.Reflection;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Markup;
+using System.Windows.Media;
+using System.Windows.Threading;
 using Microsoft.Win32;
 using D = System.Collections.Generic.Dictionary<string, object>;
 
@@ -15,13 +18,15 @@ public class HostsDesk {
     static string Read(string n) { using (var s = new StreamReader(Assembly.GetExecutingAssembly().GetManifestResourceStream(n))) return s.ReadToEnd(); }
     readonly Window w;
     readonly Action<object> send;
+    readonly Action<string> onQuickGrant;
     public readonly UserControl View;
     List<HostConfig> hosts = new List<HostConfig>();
     List<ScanEntry> discovered = new List<ScanEntry>();
-    int opSeq;
+    int opSeq, dirSeq;
     bool busy, scannedOnce;
     string dataDir = AppPaths.DataDir;
     Action<D> pendingDialogProbe;
+    readonly Dictionary<int, Action<D>> pendingDirReqs = new Dictionary<int, Action<D>>();
 
     public class ScanEntry {
         public string SshHost { get; set; }
@@ -41,9 +46,10 @@ public class HostsDesk {
     Button B(string n) { return E<Button>(n); }
     TextBlock T(string n) { return E<TextBlock>(n); }
 
-    public HostsDesk(Window owner, Action<object> sendCommand) {
+    public HostsDesk(Window owner, Action<object> sendCommand, Action<string> quickGrant = null) {
         w = owner;
         send = sendCommand;
+        onQuickGrant = quickGrant;
         var common = Read("desktop.xaml");
         int a = common.IndexOf("<Window.Resources>"), b = common.IndexOf("</Window.Resources>") + "</Window.Resources>".Length;
         View = (UserControl)XamlReader.Parse(Read("Hosts.xaml").Replace("<!--styles-->",
@@ -124,6 +130,19 @@ public class HostsDesk {
             var actions = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(12, 0, 0, 0) };
             DockPanel.SetDock(actions, Dock.Right);
 
+            var btnGrant = new Button {
+                Content = "新建授权",
+                Style = stdBtn,
+                Height = 31,
+                Padding = new Thickness(11, 0, 11, 0),
+                Margin = new Thickness(0, 0, 7, 0),
+                BorderBrush = Appearance.Paint("SelectedEdge"),
+                Foreground = Appearance.Paint("Link"),
+                FontWeight = FontWeights.SemiBold,
+                IsEnabled = h.Available,
+                ToolTip = h.Available ? ("直接为「" + h.Label + "」创建新授权") : "该主机当前被其他实例占用"
+            };
+            btnGrant.Click += (s, e) => { if (onQuickGrant != null) onQuickGrant(h.Id); };
             var btnRefresh = new Button { Content = "刷新显卡", Style = stdBtn, Height = 31, Padding = new Thickness(11, 0, 11, 0), ToolTip = "只读执行 nvidia-smi 更新显卡列表与型号" };
             btnRefresh.Click += (s, e) => {
                 if (busy) return;
@@ -142,6 +161,7 @@ public class HostsDesk {
                     return;
                 send(new { op = "delete_host", id = h.Id });
             };
+            actions.Children.Add(btnGrant);
             actions.Children.Add(btnRefresh);
             actions.Children.Add(btnEdit);
             actions.Children.Add(btnDel);
@@ -311,6 +331,61 @@ public class HostsDesk {
         SetBusy(false, "已移除主机 " + Convert.ToString(m["id"]) + "。");
     }
 
+    public void OnRemoteDirs(D m) {
+        int seq = m.ContainsKey("seq") ? Convert.ToInt32(m["seq"]) : 0;
+        Action<D> cb;
+        if (pendingDirReqs.TryGetValue(seq, out cb)) {
+            pendingDirReqs.Remove(seq);
+            cb(m);
+        }
+    }
+
+    static string LongestCommonPrefix(List<string> items) {
+        if (items == null || items.Count == 0) return "";
+        string p = items[0];
+        for (int i = 1; i < items.Count; i++) {
+            string s = items[i];
+            int k = 0;
+            int lim = Math.Min(p.Length, s.Length);
+            while (k < lim && p[k] == s[k]) k++;
+            p = p.Substring(0, k);
+            if (p.Length == 0) break;
+        }
+        return p;
+    }
+
+    static void SplitPosixPath(string text, out string parent, out string needle) {
+        string t = (text ?? "").Trim();
+        if (string.IsNullOrEmpty(t) || t == "/") {
+            parent = "/";
+            needle = "";
+            return;
+        }
+        if (t.EndsWith("/")) {
+            parent = t.TrimEnd('/');
+            if (string.IsNullOrEmpty(parent)) parent = "/";
+            needle = "";
+            return;
+        }
+        int idx = t.LastIndexOf('/');
+        if (idx <= 0) {
+            parent = "/";
+            needle = idx == 0 ? t.Substring(1) : t;
+        } else {
+            parent = t.Substring(0, idx);
+            needle = t.Substring(idx + 1);
+        }
+    }
+
+    static List<string> FilterDirMatches(List<string> allDirs, string parent, string needle) {
+        if (allDirs == null || allDirs.Count == 0) return new List<string>();
+        if (string.IsNullOrEmpty(needle)) return new List<string>(allDirs);
+        string pfx = parent == "/" ? ("/" + needle) : (parent + "/" + needle);
+        var exact = allDirs.Where(d => d.StartsWith(pfx, StringComparison.Ordinal)).ToList();
+        if (exact.Count > 0) return exact;
+        return allDirs.Where(d => d.StartsWith(pfx, StringComparison.OrdinalIgnoreCase)).ToList();
+    }
+
     bool OpenImportDialog(ScanEntry entry) {
         var dlg = new Window {
             Title = "导入到便携 SSH 配置（data\\ssh_config）",
@@ -444,16 +519,289 @@ public class HostsDesk {
         addRow2("显示别名（便于区分是啥卡）", tbLabel, "主机标识 ID（英文字母/数字/._-）", tbId);
 
         var tbSshHost = makeBox(GetStr(existingRaw, "ssh_host", GetStr(existingRaw, "id")), "SSH 配置中的 Host 别名");
-        var tbPort = makeBox(existingRaw.ContainsKey("port") ? Convert.ToString(existingRaw["port"]) : NextFreePort().ToString(), "中转机在本机 Tailscale 监听的 TCP 端口（每台主机不同）");
-        addRow2("SSH 别名（Host）", tbSshHost, "中转监听端口（Tailscale TCP）", tbPort);
+        var tbPort = makeBox(existingRaw.ContainsKey("port") ? Convert.ToString(existingRaw["port"]) : NextFreePort().ToString(), "中转机在本机监听的 TCP 端口（每台主机不同）");
+        addRow2("SSH 别名（Host）", tbSshHost, "中转监听端口（本机 TCP）", tbPort);
 
         var tbUser = makeBox(GetStr(existingRaw, "user"), "远端 Linux 登录用户名（不能是 root）");
-        var tbAlias = makeBox(GetStr(existingRaw, "default_ssh_alias"), "客户端 install-ssh.cmd 的默认 SSH 别名");
+        var tbAlias = makeBox(GetStr(existingRaw, "default_ssh_alias"), "借用人一键导入后的默认 SSH 别名");
         addRow2("远端用户名", tbUser, "客户端默认 SSH 别名", tbAlias);
 
-        var tbHome = makeBox(GetStr(existingRaw, "home"), "远端账号真实的 $HOME 路径，例如 /home/alice");
-        var tbWork = makeBox(GetStr(existingRaw, "workspace_root", GetStr(existingRaw, "home")), "每份授权默认创建独立主目录的父路径；多人共用账号时可限定到个人子目录");
-        addRow2("远端主目录 ($HOME)", tbHome, "授权主工作根目录（可限定子目录）", tbWork);
+        var dirCache = new Dictionary<string, List<string>>();
+        var exhaustiveParents = new HashSet<string>();
+        var activeTimers = new List<DispatcherTimer>();
+        var activePopups = new List<Popup>();
+        var tbHome = makeBox(GetStr(existingRaw, "home"), "SSH 登录该 Linux 账号时系统真实的 $HOME（自动识别，一般勿改）");
+        var tbWork = makeBox(GetStr(existingRaw, "workspace_root", GetStr(existingRaw, "home")), "每次授权建立 gpu-lease-xxx 目录的父路径；多人共用账号时改为个人子目录（输入 / 或按 Tab 自动补全）");
+        var tbSshCfg = new TextBox { Text = GetStr(existingRaw, "ssh_config"), Height = 34 };
+
+        Func<TextBox, Func<string>, UIElement> wrapRemotePath = (tb, getFallback) => {
+            var dock = new DockPanel();
+            var btnDrop = new Button {
+                Content = "▾",
+                Style = (Style)w.FindResource(typeof(Button)),
+                Width = 32,
+                Height = tb.Height,
+                Padding = new Thickness(0),
+                Margin = new Thickness(5, 0, 0, 0),
+                ToolTip = "自动补全远端服务器目录（输入 / 或按 Tab 也可触发）",
+                Focusable = false,
+            };
+            DockPanel.SetDock(btnDrop, Dock.Right);
+
+            var statusTxt = new TextBlock {
+                Text = "输入 / 或按 Tab 补全远端目录 · Enter 选用 · Esc 关闭",
+                FontSize = 11,
+                Foreground = Appearance.Paint("Muted"),
+                Margin = new Thickness(8, 5, 8, 4),
+                TextTrimming = TextTrimming.CharacterEllipsis,
+            };
+            var listBox = new ListBox {
+                MaxHeight = 195,
+                BorderThickness = new Thickness(0),
+                Background = Appearance.Paint("Surface"),
+                Foreground = Appearance.Paint("Ink"),
+                FontSize = 12.5,
+                Padding = new Thickness(2),
+            };
+            var popPanel = new StackPanel();
+            popPanel.Children.Add(statusTxt);
+            popPanel.Children.Add(new Border { Height = 1, Background = Appearance.Paint("Line") });
+            popPanel.Children.Add(listBox);
+            var popBorder = new Border {
+                Background = Appearance.Paint("Surface"),
+                BorderBrush = Appearance.Paint("SelectedEdge"),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(8),
+                Child = popPanel,
+            };
+            var popup = new Popup {
+                PlacementTarget = tb,
+                Placement = PlacementMode.Bottom,
+                StaysOpen = false,
+                AllowsTransparency = true,
+                Child = popBorder,
+            };
+            activePopups.Add(popup);
+
+            bool suppressChange = false;
+            int localReqSeq = 0;
+            var debounce = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(260) };
+            activeTimers.Add(debounce);
+
+            Action<string, bool> applyChosen = (chosen, appendSlash) => {
+                if (string.IsNullOrEmpty(chosen)) return;
+                suppressChange = true;
+                try {
+                    tb.Text = appendSlash ? (chosen.TrimEnd('/') + "/") : chosen;
+                    tb.CaretIndex = tb.Text.Length;
+                } finally { suppressChange = false; }
+                tb.Focus();
+            };
+
+            Action<bool> triggerComplete = null;
+            triggerComplete = (forceOpen) => {
+                string sh = tbSshHost.Text.Trim();
+                if (string.IsNullOrEmpty(sh)) {
+                    if (forceOpen) {
+                        popBorder.MinWidth = Math.Max(280, tb.ActualWidth + 37);
+                        statusTxt.Text = "请先填写上方 SSH 别名，才能补全远端目录。";
+                        listBox.Items.Clear();
+                        popup.IsOpen = true;
+                    }
+                    return;
+                }
+                string cfg = tbSshCfg.Text.Trim();
+                string raw = tb.Text.Trim();
+                if (string.IsNullOrEmpty(raw)) {
+                    string fb = getFallback != null ? (getFallback() ?? "").Trim() : "";
+                    raw = string.IsNullOrEmpty(fb) ? "/" : (fb.TrimEnd('/') + "/");
+                }
+                if (!raw.StartsWith("/") && !raw.StartsWith("~")) {
+                    if (!forceOpen) { popup.IsOpen = false; return; }
+                    raw = "/" + raw;
+                }
+
+                string parent, needle;
+                bool isTilde = raw.StartsWith("~");
+                SplitPosixPath(raw, out parent, out needle);
+                string cacheKey = sh + "|" + cfg + "|" + parent;
+
+                Action<List<string>, string> showMatches = (matches, popHeader) => {
+                    popBorder.MinWidth = Math.Max(280, tb.ActualWidth + 37);
+                    listBox.Items.Clear();
+                    foreach (string item in matches) listBox.Items.Add(item);
+                    if (matches.Count > 0) {
+                        listBox.SelectedIndex = 0;
+                        statusTxt.Text = popHeader + "（" + matches.Count + " 项 · Tab 进入下级 · Enter 选中）";
+                    } else {
+                        statusTxt.Text = popHeader + "（无匹配子目录）";
+                    }
+                    popup.IsOpen = true;
+                };
+
+                if (!isTilde && dirCache.ContainsKey(cacheKey) && exhaustiveParents.Contains(cacheKey)) {
+                    var matches = FilterDirMatches(dirCache[cacheKey], parent, needle);
+                    if (matches.Count > 0 || forceOpen) {
+                        showMatches(matches, parent);
+                    } else {
+                        popup.IsOpen = false;
+                    }
+                    return;
+                }
+
+                int mySeq = ++dirSeq;
+                localReqSeq = mySeq;
+                popBorder.MinWidth = Math.Max(280, tb.ActualWidth + 37);
+                statusTxt.Text = "正在读取远端目录 " + (isTilde ? "~" : parent) + " …";
+                listBox.Items.Clear();
+                popup.IsOpen = true;
+
+                pendingDirReqs[mySeq] = (res) => {
+                    if (mySeq != localReqSeq) return;
+                    string err = GetStr(res, "error");
+                    if (!string.IsNullOrEmpty(err)) {
+                        statusTxt.Text = "读取失败：" + err;
+                        listBox.Items.Clear();
+                        popup.IsOpen = true;
+                        return;
+                    }
+                    string rParent = GetStr(res, "parent", parent);
+                    bool complete = res.ContainsKey("complete") && Convert.ToBoolean(res["complete"]);
+                    var dirs = res.ContainsKey("dirs") && res["dirs"] is object[]
+                        ? ((object[])res["dirs"]).Select(x => Convert.ToString(x)).Where(x => !string.IsNullOrEmpty(x)).ToList()
+                        : new List<string>();
+                    string rKey = sh + "|" + cfg + "|" + rParent;
+                    if (complete) {
+                        dirCache[rKey] = dirs;
+                        exhaustiveParents.Add(rKey);
+                    }
+                    string curText = tb.Text.Trim();
+                    string curP, curN;
+                    if (string.IsNullOrEmpty(curText) || curText.StartsWith("~")) {
+                        curP = rParent; curN = "";
+                    } else {
+                        SplitPosixPath(curText, out curP, out curN);
+                    }
+                    var matches = curP == rParent ? FilterDirMatches(dirs, curP, curN) : dirs;
+                    showMatches(matches, rParent);
+                };
+                send(new { op = "list_remote_dirs", seq = mySeq, ssh_host = sh, ssh_config = cfg, prefix = raw, transport = "ssh" });
+            };
+
+            debounce.Tick += (s, e) => {
+                debounce.Stop();
+                if (!tb.IsKeyboardFocusWithin) return;
+                string txt = tb.Text.Trim();
+                if (txt.StartsWith("/")) triggerComplete(false);
+            };
+
+            tb.TextChanged += (s, e) => {
+                if (suppressChange || !tb.IsKeyboardFocusWithin) return;
+                string txt = tb.Text.Trim();
+                if (!txt.StartsWith("/")) {
+                    debounce.Stop();
+                    popup.IsOpen = false;
+                    return;
+                }
+                string p, n;
+                SplitPosixPath(txt, out p, out n);
+                string ck = tbSshHost.Text.Trim() + "|" + tbSshCfg.Text.Trim() + "|" + p;
+                if (dirCache.ContainsKey(ck) && exhaustiveParents.Contains(ck)) {
+                    debounce.Stop();
+                    triggerComplete(false);
+                } else {
+                    debounce.Stop();
+                    debounce.Start();
+                }
+            };
+
+            tb.PreviewKeyDown += (s, e) => {
+                if (e.Key == Key.Escape && popup.IsOpen) {
+                    popup.IsOpen = false;
+                    e.Handled = true;
+                    return;
+                }
+                if (e.Key == Key.Down) {
+                    if (!popup.IsOpen) {
+                        triggerComplete(true);
+                    } else if (listBox.Items.Count > 0) {
+                        listBox.SelectedIndex = (listBox.SelectedIndex + 1) % listBox.Items.Count;
+                        listBox.ScrollIntoView(listBox.SelectedItem);
+                    }
+                    e.Handled = true;
+                    return;
+                }
+                if (e.Key == Key.Up && popup.IsOpen && listBox.Items.Count > 0) {
+                    int next = listBox.SelectedIndex - 1;
+                    listBox.SelectedIndex = next < 0 ? listBox.Items.Count - 1 : next;
+                    listBox.ScrollIntoView(listBox.SelectedItem);
+                    e.Handled = true;
+                    return;
+                }
+                if (e.Key == Key.Enter && popup.IsOpen && listBox.SelectedItem != null) {
+                    applyChosen(Convert.ToString(listBox.SelectedItem), false);
+                    popup.IsOpen = false;
+                    e.Handled = true;
+                    return;
+                }
+                if (e.Key == Key.Tab) {
+                    string txt = tb.Text.Trim();
+                    if (popup.IsOpen && listBox.Items.Count > 0) {
+                        var allItems = listBox.Items.Cast<object>().Select(x => Convert.ToString(x)).ToList();
+                        string lcp = LongestCommonPrefix(allItems);
+                        if (allItems.Count > 1 && lcp.Length > txt.Length && lcp.StartsWith(txt, StringComparison.Ordinal)) {
+                            applyChosen(lcp, false);
+                            triggerComplete(true);
+                        } else {
+                            string sel = listBox.SelectedItem != null ? Convert.ToString(listBox.SelectedItem) : allItems[0];
+                            applyChosen(sel, true);
+                            triggerComplete(true);
+                        }
+                        e.Handled = true;
+                        return;
+                    }
+                    if (txt.StartsWith("/") || txt.StartsWith("~")) {
+                        triggerComplete(true);
+                        e.Handled = true;
+                        return;
+                    }
+                }
+            };
+
+            listBox.PreviewMouseLeftButtonUp += (s, e) => {
+                var item = ItemsControl.ContainerFromElement(listBox, e.OriginalSource as DependencyObject) as ListBoxItem;
+                if (item != null && item.Content != null) {
+                    applyChosen(Convert.ToString(item.Content), false);
+                    popup.IsOpen = false;
+                    e.Handled = true;
+                }
+            };
+
+            btnDrop.Click += (s, e) => {
+                if (popup.IsOpen) { popup.IsOpen = false; return; }
+                tb.Focus();
+                triggerComplete(true);
+            };
+
+            dock.Children.Add(btnDrop);
+            dock.Children.Add(tb);
+            return dock;
+        };
+
+        // Single clean directory field on main form; system $HOME is auto-detected and tucked into Advanced
+        var workSection = new StackPanel { Margin = new Thickness(0, 0, 0, 10) };
+        workSection.Children.Add(new TextBlock { Text = "授权存放目录（gpu-lease-* 建在这里；多人共用账号可改为个人子目录）", FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 0, 0, 4) });
+        workSection.Children.Add(wrapRemotePath(tbWork, () => tbHome.Text.Trim()));
+        var workHomeNote = new TextBlock { FontSize = 11.5, Foreground = Appearance.Paint("Muted"), Margin = new Thickness(2, 4, 0, 0), TextWrapping = TextWrapping.Wrap };
+        Action refreshWorkNote = () => {
+            string hm = tbHome.Text.Trim();
+            workHomeNote.Text = string.IsNullOrEmpty(hm)
+                ? "输入 / 或按 Tab 自动补全远端服务器路径（也可点右侧 ▾ 浏览目录）。"
+                : ("已自动识别登录账号 $HOME：" + hm + "（独享账号保持默认即可；输入 / 或按 Tab 可补全子目录）");
+        };
+        refreshWorkNote();
+        workSection.Children.Add(workHomeNote);
+        form.Children.Add(workSection);
 
         var tbGpuCount = makeBox(existingRaw.ContainsKey("gpu_count") ? Convert.ToString(existingRaw["gpu_count"]) : "1", "服务器总显卡数（1-16）");
         var tbGpuModel = makeBox(GetStr(existingRaw, "gpu_model"), "显卡型号关键字（用于安全校验；混插多型号可留空）");
@@ -514,9 +862,8 @@ public class HostsDesk {
         // Collapsible Advanced Options (Extra directories, Monitor, Custom SSH Config)
         var extraRowsPanel = new StackPanel();
         var extraRowEntries = new List<Tuple<string, TextBox, TextBox, CheckBox, Border>>();
-        var tbMonDir = makeBox(GetStr(existingRaw, "monitor_dir"), "可选 gpu-monitor 目录路径（含 report.html），留空仍可查看实时 nvidia-smi");
+        var tbMonDir = makeBox(GetStr(existingRaw, "monitor_dir"), "可选 gpu-monitor 目录路径（含 report.html），留空仍可查看实时 nvidia-smi（输入 / 或按 Tab 自动补全）");
         var tbMonTz = makeBox(GetStr(existingRaw, "monitor_tz"), "可选时区，例如 Asia/Shanghai");
-        var tbSshCfg = new TextBox { Text = GetStr(existingRaw, "ssh_config"), Height = 34 };
 
         var advHeaderText = new TextBlock { FontWeight = FontWeights.SemiBold, Foreground = Appearance.Paint("Ink") };
         Action updateAdvSummary = () => {
@@ -564,9 +911,9 @@ public class HostsDesk {
             topGrid.Children.Add(nameCol);
 
             var pathCol = new StackPanel();
-            pathCol.Children.Add(new TextBlock { Text = "远端绝对路径（必填）", FontSize = 11.5, Foreground = Appearance.Paint("Muted"), Margin = new Thickness(0, 0, 0, 3) });
-            var tbPath = new TextBox { Text = epath ?? "", Height = 32, ToolTip = "例如 /mnt/data/alice 或 /home/Share/alice；授权时会在其下为每次授权建独立子目录" };
-            pathCol.Children.Add(tbPath);
+            pathCol.Children.Add(new TextBlock { Text = "远端绝对路径（必填，输入 / 或按 Tab 补全）", FontSize = 11.5, Foreground = Appearance.Paint("Muted"), Margin = new Thickness(0, 0, 0, 3) });
+            var tbPath = new TextBox { Text = epath ?? "", Height = 32, ToolTip = "例如 /mnt/data/alice 或 /home/Share/alice；授权时会在其下为每次授权建独立子目录（输入 / 或按 Tab 自动补全）" };
+            pathCol.Children.Add(wrapRemotePath(tbPath, () => tbWork.Text.Trim()));
             Grid.SetColumn(pathCol, 2);
             topGrid.Children.Add(pathCol);
 
@@ -650,7 +997,7 @@ public class HostsDesk {
         monGrid.ColumnDefinitions.Add(new ColumnDefinition());
         monGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(14) });
         monGrid.ColumnDefinitions.Add(new ColumnDefinition());
-        var ms1 = new StackPanel(); ms1.Children.Add(new TextBlock { Text = "可选显卡监控目录（report.html）", FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 0, 0, 4) }); ms1.Children.Add(tbMonDir);
+        var ms1 = new StackPanel(); ms1.Children.Add(new TextBlock { Text = "可选显卡监控目录（report.html）", FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 0, 0, 4) }); ms1.Children.Add(wrapRemotePath(tbMonDir, () => tbHome.Text.Trim()));
         var ms2 = new StackPanel(); ms2.Children.Add(new TextBlock { Text = "监控时区（可选）", FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 0, 0, 4) }); ms2.Children.Add(tbMonTz);
         Grid.SetColumn(ms1, 0); Grid.SetColumn(ms2, 2);
         monGrid.Children.Add(ms1); monGrid.Children.Add(ms2);
@@ -669,6 +1016,10 @@ public class HostsDesk {
         cfgDock.Children.Add(btnPickCfg);
         cfgDock.Children.Add(tbSshCfg);
         advBody.Children.Add(cfgDock);
+
+        advBody.Children.Add(new TextBlock { Text = "登录账号系统 $HOME（自动探测，仅离线手动添加主机时需填写）", FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 8, 0, 4) });
+        tbHome.TextChanged += (s, e) => refreshWorkNote();
+        advBody.Children.Add(tbHome);
 
         var advBorder = new Border {
             Background = Appearance.Paint("Inset"),
@@ -709,6 +1060,7 @@ public class HostsDesk {
                 string newHome = GetStr(p, "home", tbHome.Text);
                 bool wsSameAsOldHome = string.IsNullOrWhiteSpace(tbWork.Text) || tbWork.Text.Trim() == tbHome.Text.Trim();
                 tbHome.Text = newHome;
+                refreshWorkNote();
                 if (wsSameAsOldHome) tbWork.Text = newHome;
                 if (string.IsNullOrWhiteSpace(tbId.Text) && !isEdit) tbId.Text = sh;
                 if (string.IsNullOrWhiteSpace(tbLabel.Text) || tbLabel.Text.Trim() == sh) tbLabel.Text = GetStr(p, "label", sh);
@@ -774,14 +1126,16 @@ public class HostsDesk {
                     { "require_mount", er.Item4.IsChecked == true },
                 });
             }
+            string workToSave = string.IsNullOrWhiteSpace(tbWork.Text) ? tbHome.Text.Trim() : tbWork.Text.Trim();
+            string homeToSave = string.IsNullOrWhiteSpace(tbHome.Text) ? workToSave : tbHome.Text.Trim();
             resultPayload = new D {
                 { "id", id },
                 { "ssh_host", sh },
                 { "ssh_config", tbSshCfg.Text.Trim() },
                 { "label", tbLabel.Text.Trim() },
                 { "user", tbUser.Text.Trim() },
-                { "home", tbHome.Text.Trim() },
-                { "workspace_root", string.IsNullOrWhiteSpace(tbWork.Text) ? tbHome.Text.Trim() : tbWork.Text.Trim() },
+                { "home", homeToSave },
+                { "workspace_root", workToSave },
                 { "port", portNum },
                 { "gpu_count", gcnt },
                 { "gpu_model", tbGpuModel.Text.Trim() },
@@ -804,7 +1158,12 @@ public class HostsDesk {
         outer.Children.Add(footer);
 
         dlg.Content = outer;
-        dlg.Closed += (s, e) => { pendingDialogProbe = null; };
+        dlg.Closed += (s, e) => {
+            pendingDialogProbe = null;
+            pendingDirReqs.Clear();
+            foreach (var tm in activeTimers) { try { tm.Stop(); } catch { } }
+            foreach (var pp in activePopups) { try { pp.IsOpen = false; } catch { } }
+        };
         if (dlg.ShowDialog() == true && resultPayload != null) {
             send(new { op = "save_host", host = resultPayload });
         }

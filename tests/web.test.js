@@ -116,6 +116,146 @@ test('切换监控目标后，先发后到的采样不得覆盖新主机', async
   assert.equal(state.monData.target, 'two');
 });
 
+test('刚打开监控就显示后台曲线，实时请求失败后仍保留', async () => {
+  const { ui, state, el } = page();
+  let fail;
+  const history = [10, 40].map(t => ({ t, gpus: [{ i: 3, u: t }] }));
+  ui.api = async (_, url) => {
+    if (url.endsWith('/history')) return { history };
+    if (url.endsWith('/live')) return new Promise((_, reject) => { fail = reject; });
+    return new Promise(() => {});
+  };
+  ui.switchTab('monitor');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(el('content').innerHTML, /<polyline/);
+  assert.doesNotMatch(el('content').innerHTML, /实时状态/);
+  fail(new Error('offline'));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(state.monPending, null);
+  assert.match(el('content').innerHTML, /<polyline/);
+});
+
+test('迟到的历史预览不能覆盖已刷新的实时数据', async () => {
+  const { ui, state } = page();
+  state.tab = 'monitor';
+  ui.renderMonitor();
+  let finish;
+  const fresh = { target: 'one', live_time: 42, history: [] };
+  ui.api = (_, url) => url.endsWith('/history')
+    ? new Promise(resolve => { finish = resolve; }) : Promise.resolve(fresh);
+  await ui.pollMonitor(true);
+  finish({ history: [{ t: 1, gpus: [] }] });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(state.monData, fresh);
+});
+
+test('缺采可折叠或按原比例展示，悬停只对照两端的真实读数', () => {
+  const { ui, state } = page();
+  const rows = [[0,0,0],[60,97,48.5],[960,0,0],[990,78,39]].map(([t,u,avg]) => ({
+    t: 1700000000+t, gap: t===960, gpus:[{i:0, u, avg, m:8888, mt:24564}]
+  }));
+  const chart = ui.buildTrendSvg(rows,1045);
+  assert.equal(chart.match(/<polyline/g).length, 6);
+  assert.doesNotMatch(chart, /<polygon/);
+  const {x,folded} = ui.trendLayout(rows,1045);
+  assert.equal(folded,1);
+  assert.ok(x(rows[2])-x(rows[1])<=74);
+  assert.match(chart,/已折叠 1 段缺采/);
+  const gap = ui.trendHit(rows,1045,(x(rows[2])+x(rows[1]))/2);
+  assert.match(gap.html, /无采样/);
+  assert.match(gap.html, /15分/);
+  assert.match(gap.html, /97% → 0%/);
+  assert.doesNotMatch(gap.marker, /circle/);
+  assert.match(ui.trendHit(rows,1045,x(rows[1])).html,/48.5%/);
+  state.monFold = false;
+  assert.equal(ui.trendLayout(rows,1045).x(rows[1]),103);
+  assert.match(ui.trendHit(rows,1045,543).html,/无采样/);
+  const peak = ui.trendHit(rows,1045,103);
+  assert.match(peak.html, /97%/);
+  assert.match(peak.html, /48.5%/);
+  assert.match(peak.html, /36.2%/);
+  assert.match(ui.trendHit(rows,1045,1033).html, /39%/);
+});
+
+test('隐藏的 GPU 不出现在折线或悬停详情里，单点也可查看', () => {
+  const { ui, state } = page();
+  const sample = { t: 1700000000, gpus: [{ i:1, u:98 }, { i:3, u:52 }] };
+  state.monHidden.add(1);
+  const chart = ui.buildTrendSvg([sample]);
+  assert.match(chart, /circle/);
+  const hit = ui.trendHit([sample],820,400);
+  assert.match(hit.html, /GPU 3/);
+  assert.doesNotMatch(hit.html, /GPU 1/);
+  assert.match(hit.html, /52%/);
+});
+
+test('手动切换时间范围只读历史，保留当次实时状态', async () => {
+  const { ui, state, el, requests } = page();
+  state.tab = 'monitor';
+  ui.renderMonitor();
+  state.monData = {live_time: 123, history: []};
+  ui.renderMonitor();
+  el('mRange').value = '86400';
+  await el('mRange').onchange();
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].url, '/api/monitor/history');
+  assert.equal(requests[0].window_sec, 86400);
+  assert.equal(state.monData.live_time, 123);
+});
+
+test('30 天热力图按卡样本加权统计，未采样小时和隐藏的卡不参与', () => {
+  const { ui, state } = page();
+  const stamp = ui.fmtTime(Date.now()/1000).slice(0,13);
+  const hours = [{stamp,gpus:[{i:0,n:1,total:0,peak:0,mem:400,idle:1},
+    {i:1,n:3,total:200,peak:99,mem:8192,idle:0}]}];
+  state.monWindow = 2592000;
+  const report = ui.hourReport(hours);
+  assert.equal(report.match(/data-info=/g).length, 720);
+  assert.match(report,/平均 50.0%　峰值 99%　空闲 25.0%　单卡最高显存 8.0 GiB/);
+  assert.equal(report.match(/无采样"/g).length,719);
+  state.monWindow = 604800;
+  state.monHidden.add(0);
+  const week = ui.hourReport(hours);
+  assert.equal(week.match(/data-info=/g).length,168);
+  assert.match(week,/平均 66.7%　峰值 99%　空闲 0.0%/);
+  const rows = [{t:1700000000, gpus:[{i:1,u:42,m:9216,mt:24576,tp:61,pw:134}]}];
+  const tip = ui.trendHit(rows,960,300).html;
+  assert.match(tip,/9\.0 GiB/);
+  assert.doesNotMatch(tip,/°C|134 W/);
+});
+
+test('监控页面保留左侧栏，算力与显存分卡独立绘图，多卡默认隐藏瞬时细线且进程带运行时间', () => {
+  const { ui, state, el } = page();
+  assert.doesNotMatch(html, /\.layout:has\(#mSource\)\s*\.sidebar\s*\{\s*display\s*:\s*none/);
+  const rows = [
+    { t: 1700000000, gpus: [{ i: 0, u: 62, avg: 41.2, m: 12288, mt: 24576, tp: 55, pw: 210 }] },
+    { t: 1700000030, gpus: [{ i: 0, u: 74, avg: 44.5, m: 12288, mt: 24576, tp: 58, pw: 230 }] }
+  ];
+  const chart = ui.buildTrendSvg(rows, 820);
+  assert.match(chart, /data-chart="util"/);
+  assert.match(chart, /data-chart="mem"/);
+  assert.match(chart, /<linearGradient/);
+  assert.match(chart, /<path d="M/);
+  const utilTip = ui.trendHit(rows, 820, 43, undefined, 'util').html;
+  const memTip = ui.trendHit(rows, 820, 43, undefined, 'mem').html;
+  assert.match(utilTip, /62%.*算力/);
+  assert.match(memTip, /12\.0 GiB.*50\.0%/);
+  assert.doesNotMatch(utilTip, /°C|210 W/);
+  const fourGpus = [0, 30].map(dt => ({
+    t: 1700000000 + dt,
+    gpus: [0, 1, 2, 3].map(i => ({ i, u: 90, avg: 40, m: 8192, mt: 24576 }))
+  }));
+  const cleanMulti = ui.buildTrendSvg(fourGpus, 820);
+  assert.equal(cleanMulti.match(/<polyline/g).length, 8);
+  assert.doesNotMatch(cleanMulti, /<path d="M/);
+  assert.match(cleanMulti, /已隐藏/);
+  state.tab = 'monitor';
+  ui.renderMonitor();
+  state.monData = { live_time: 1700005000, live: [], history: [], procs: [{ gpu: 0, pid: '123', user: 'alice', name: 'python', mem: 10240, start_time: 1700001400, elapsed: 3600 }] };
+  ui.renderMonitor();
+  assert.match(el('content').innerHTML, /启动 · 已运行 1时/);
+});
+
 test('主机卡池使用实际探测到的设备编号', () => {
   const { ui, el } = page();
   ui.renderHostGpuPool(2, [3], [{ index: 1 }, { index: 3 }]);
@@ -123,4 +263,33 @@ test('主机卡池使用实际探测到的设备编号', () => {
   assert.doesNotMatch(pool, /value="0"/);
   assert.doesNotMatch(pool, /value="1" checked/);
   assert.match(pool, /value="3" checked/);
+});
+
+test('侧边栏精简为两行卡片且设置弹窗同步自动恢复开关', async () => {
+  const { ui, state, el, requests } = page();
+  state.state = {
+    app_version: '1.1.0',
+    github_repo: 'paperlark/gpu-share-manager',
+    platform: 'linux',
+    data_dir: '/tmp/data',
+    settings: { auto_resume: false, autostart_supported: true, autostart: false },
+    hosts: [{ id: 'lab', label: 'lab', gpu_model: 'RTX 4090', gpu_count: 2, port: 24090 }],
+    rows: [
+      { unit: A, who: '甲', purpose: '课程训练', state: '使用中', host_label: 'lab', gpu_model: 'RTX 4090', gpus: '0', role: '外借', created: 1700000000 },
+      { unit: B, who: '乙', purpose: '共享使用', state: '已撤销', host_label: 'lab', gpu_model: 'RTX 4090', gpus: '0', role: '外借', created: 1700000000 }
+    ]
+  };
+  ui.renderSidebar();
+  const listHtml = el('leaseList').innerHTML;
+  assert.equal((listHtml.match(/class="lease-sub"/g) || []).length, 2);
+  assert.match(listHtml, /<div class="lease-sub">RTX 4090 · 课程训练<\/div>/);
+  assert.doesNotMatch(listHtml, /<div class="lease-sub">[^<]*共享使用/);
+  ui.openSettingsModal();
+  assert.equal(el('setAutoResume').checked, false);
+  assert.equal(el('setAutoStartWrap').style.display, '');
+  el('setAutoResume').checked = true;
+  await el('setAutoResume').onchange({ target: el('setAutoResume') });
+  assert.deepEqual(requests.filter(x => x.url === '/api/settings'), [
+    { url: '/api/settings', auto_resume: true }
+  ]);
 });

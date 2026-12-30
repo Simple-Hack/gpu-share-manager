@@ -148,14 +148,15 @@ def lease(key, seconds, demo, gpus="0", memory=24, cpu=8, share=False, *, manage
             info.update(profile_id=profile_id, certificate=profile["certificate"])
         yield info
     finally:
-        end = owner(f'RD="${{XDG_RUNTIME_DIR:-/run/user/$(id -u)}}"; '
-                    f'if systemctl --user is-active --quiet {unit}; then '
-                    f'systemctl --user stop {unit}; fi; '
-                    f'for i in 1 2 3 4 5 6 7 8 9 10; do '
-                    f'if [ ! -e "$RD/{unit}" ]; then echo clean; break; fi; sleep 0.15; done', target=target)
-        if end != "clean":
-            raise RuntimeError("Verify lease cleanup: " + unit)
-        print("Temporary service and key directory removed.", flush=True)
+        if not info.get("skip_exit_cleanup"):
+            end = owner(f'RD="${{XDG_RUNTIME_DIR:-/run/user/$(id -u)}}"; '
+                        f'if systemctl --user is-active --quiet {unit}; then '
+                        f'systemctl --user stop {unit}; fi; '
+                        f'for i in 1 2 3 4 5 6 7 8 9 10; do '
+                        f'if [ ! -e "$RD/{unit}" ]; then echo clean; break; fi; sleep 0.15; done', target=target)
+            if end != "clean":
+                raise RuntimeError("Verify lease cleanup: " + unit)
+            print("Temporary service and key directory removed.", flush=True)
 
 
 def timer_request(unit, revision=None, seconds=None, *, gpus=None, target):
