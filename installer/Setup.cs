@@ -250,9 +250,20 @@ public static class InstallerProgram {
             }
         }
 
-        // Clean stale Python bytecode cache inside app\
+        // Clean stale Python bytecode cache inside app\ and legacy v1.0 markdown tutorial files
         foreach (string cache in new[] { Path.Combine(fullDir, "app", "__pycache__"), Path.Combine(fullDir, "app", "gateway", "__pycache__") }) {
             try { if (Directory.Exists(cache)) Directory.Delete(cache, true); } catch { }
+        }
+        foreach (string legacyDoc in new[] {
+            "00 快速上手与便携迁移.md",
+            "01 自用教程｜在家连接和给别人开通.md",
+            "02 他用教程｜发给借用人和他的AI.md",
+            "03 组内多机共享设计.md"
+        }) {
+            try {
+                string dp = Path.Combine(fullDir, legacyDoc);
+                if (File.Exists(dp)) File.Delete(dp);
+            } catch { }
         }
 
         // Ensure portable data\ directory exists inside the install folder (never on C:\AppData)

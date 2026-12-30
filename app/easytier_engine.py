@@ -24,6 +24,7 @@ import zipfile
 
 import hosts_store
 import platform_compat
+import updater
 
 EASYTIER_VERSION = "2.7.2"
 EASYTIER_ASSETS = {
@@ -160,18 +161,13 @@ def ensure_easytier_installed(allow_download: bool = True, *, timeout: float = 2
         tmp_dir = hosts_store.tmp_dir()
         tmp_zip = tmp_dir / f"easytier-{secrets.token_hex(4)}.zip"
         try:
-            req = urllib.request.Request(spec["url"], headers={"User-Agent": "gpu-share-manager/1.0"})
-            h = hashlib.sha256()
-            with urllib.request.urlopen(req, timeout=float(timeout)) as resp, tmp_zip.open("wb") as fp:
-                while True:
-                    chunk = resp.read(131072)
-                    if not chunk:
-                        break
-                    h.update(chunk)
-                    fp.write(chunk)
-            digest = h.hexdigest().lower()
-            if digest != spec["sha256"].lower():
-                raise RuntimeError("EasyTier 组件 SHA256 校验失败，已中止安装。")
+            updater.download_verified_file(
+                spec["url"],
+                tmp_zip,
+                expected_sha256=spec["sha256"],
+                timeout=float(timeout),
+                threads=updater.DEFAULT_DOWNLOAD_THREADS,
+            )
             wanted = set(spec["files"])
             with zipfile.ZipFile(tmp_zip, "r") as zf:
                 for info in zf.infolist():

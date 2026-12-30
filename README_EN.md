@@ -90,6 +90,7 @@ Default **EasyTier** covers most remote scenarios; you can also pick another mod
 
 ```bash
 gpu-share status                                   # Check daemon, EasyTier & Tailscale status
+gpu-share update --apply                           # One-command in-place upgrade (multi-thread + SHA256-verified mirror fallback, preserves data/)
 gpu-share web                                      # Open local secure Web UI (--no-browser on servers; forward with ssh -L 24088:127.0.0.1:24088 <server>)
 
 # Provider

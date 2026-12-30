@@ -1,30 +1,30 @@
 {
   "manifest_version": 2,
   "latest": "1.1.0",
-  "released_at": "2026-12-30T13:37:10Z",
+  "released_at": "2026-12-30T13:59:38Z",
   "channel": "stable",
   "force": false,
   "force_below": null,
   "force_versions": [],
   "force_after_hours": 0,
   "message": "GPU 共享管理器 v1.1.0（Windows + Linux 双平台版）已发布：覆盖安装自动完整保留 data/ 配置与历史记录。",
-  "release_notes": "- 显卡监控全新重构：算力利用率与显存占用分卡独立绘图，支持双图联动悬停、多卡自动精简防杂乱、跨天日期刻度与更清晰的缺采提示，显存进程列表新增启动时间与已运行时长，切监控页保留左侧导航栏。\n- 左侧边栏大幅精简：授权记录压缩为清爽 2 行卡片防截断，低频项统一收进左下角独立「设置」中心（主题色、深色模式、开机自启、自动恢复、Tailscale 分享、版本更新与 GitHub）。\n- 新增开机自启与可选自动恢复：Windows 支持开机静默启动到托盘持续监控（卸载自动清理），Linux 支持切换 systemd --user 自启；可选开启「启动时自动恢复未关闭的授权」，仅恢复因关机/重启/异常退出中断且未过期的授权（原连接码直接复用，手动撤销或彻底退出绝不恢复）。\n- 连接与易用性优化：修复 EasyTier 与 VS Code Remote-SSH 连通、运行中动态加卡立即刷新、新增自定义主机别名与远端目录自动补全、编辑页右上角快捷返回，并精简上手教程与文档。",
+  "release_notes": "- 显卡监控全新重构：算力利用率与显存占用分卡独立绘图，支持双图联动悬停、多卡自动精简防杂乱、跨天日期刻度与更清晰的缺采提示，显存进程列表新增启动时间与已运行时长，切监控页保留左侧导航栏。\n- 左侧边栏大幅精简：授权记录压缩为清爽 2 行卡片防截断，低频项统一收进左下角独立「设置」中心（主题色、深色模式、开机自启、自动恢复、Tailscale 分享、版本更新与 GitHub）。\n- 新增开机自启与可选自动恢复：Windows 支持开机静默启动到托盘持续监控（卸载自动清理），Linux 支持切换 systemd --user 自启；可选开启「启动时自动恢复未关闭的授权」，仅恢复因关机/重启/异常退出中断且未过期的授权（原连接码直接复用，手动撤销或彻底退出绝不恢复）。\n- 连接与易用性优化：修复 EasyTier 与 VS Code Remote-SSH 连通、运行中动态加卡立即刷新、新增自定义主机别名与远端目录自动补全、编辑页右上角快捷返回，并精简上手教程与文档。\n- 更新与下载加速：Windows 桌面端支持无向导原地直更；新增跨平台 `gpu-share update --apply` 一键原地升级，支持直连 GitHub 4 线程加速与受 SHA256 校验保护的镜像保底。",
   "release_url": "https://github.com/paperlark/gpu-share-manager/releases/tag/v1.1.0",
   "installer_name": "GPUShareManager-Setup-v1.1.0.exe",
   "installer_url": "https://github.com/paperlark/gpu-share-manager/releases/download/v1.1.0/GPUShareManager-Setup-v1.1.0.exe",
-  "installer_sha256": "b220215b995dab12306560aeb2329c200497d2acddb09ad9129a51126e440443",
+  "installer_sha256": "90f3b1698f0ffe1a2ef275563eccdfb4263514113850cfab0d8b78e6e2340780",
   "platforms": {
     "windows": {
       "name": "GPUShareManager-Setup-v1.1.0.exe",
       "url": "https://github.com/paperlark/gpu-share-manager/releases/download/v1.1.0/GPUShareManager-Setup-v1.1.0.exe",
-      "sha256": "b220215b995dab12306560aeb2329c200497d2acddb09ad9129a51126e440443",
-      "size": 26006528
+      "sha256": "90f3b1698f0ffe1a2ef275563eccdfb4263514113850cfab0d8b78e6e2340780",
+      "size": 26006016
     },
     "linux": {
       "name": "gpu-share-manager-linux-v1.1.0.tar.gz",
       "url": "https://github.com/paperlark/gpu-share-manager/releases/download/v1.1.0/gpu-share-manager-linux-v1.1.0.tar.gz",
-      "sha256": "afd05e407571ce5a0505db7639d472656c6407353d245d8b22453447d53d4dc5",
-      "size": 200750
+      "sha256": "b52976bc24bcac3e029fdcf536614d4a9aaa7608e1017fb96649174af54c820f",
+      "size": 195903
     }
   }
 }

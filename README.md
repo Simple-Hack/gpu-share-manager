@@ -90,6 +90,7 @@ curl -fsSL https://raw.githubusercontent.com/paperlark/gpu-share-manager/main/in
 
 ```bash
 gpu-share status                                   # 查看服务、EasyTier 与 Tailscale 状态
+gpu-share update --apply                           # 一键检查、多线程下载（含镜像保底与 SHA256 校验）并原地升级（保留 data/）
 gpu-share web                                      # 启动本地安全 Web 界面（无桌面加 --no-browser，本地 ssh -L 24088:127.0.0.1:24088 <服务器> 访问）
 
 # 机主

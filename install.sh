@@ -6,6 +6,8 @@
 set -eu
 
 REPO="${GPU_SHARE_REPO:-paperlark/gpu-share-manager}"
+MIRROR_ENV="${GPU_SHARE_MIRROR:-}"
+FALLBACK_MIRRORS="https://cdn.gh-proxy.org/ https://hk.gh-proxy.org/ https://ghproxy.net/"
 TMP_DIR=""
 
 cleanup() {
@@ -30,6 +32,78 @@ download_file() {
     else
         die "curl or wget is required to download GPU Share Manager."
     fi
+}
+
+normalize_mirror() {
+    raw="$1"
+    case "$raw" in
+        https://*)
+            printf '%s/' "${raw%/}"
+            ;;
+        *)
+            printf ''
+            ;;
+    esac
+}
+
+download_with_mirrors() {
+    direct_url="$1"
+    out="$2"
+    expected_sha="$3"
+    allow_fallback="$4"
+
+    tried=""
+    custom=""
+    fallbacks_on=1
+    case "$(printf '%s' "$MIRROR_ENV" | tr 'A-Z' 'a-z')" in
+        none|off|direct|0|false)
+            fallbacks_on=0
+            ;;
+        https://*)
+            custom="$(normalize_mirror "$MIRROR_ENV")"
+            ;;
+    esac
+
+    candidates=""
+    if [ -n "$custom" ]; then
+        candidates="${custom}${direct_url}"
+    fi
+    candidates="${candidates}${candidates:+ }${direct_url}"
+    if [ "$allow_fallback" = "1" ] && [ "$fallbacks_on" = "1" ]; then
+        for m in $FALLBACK_MIRRORS; do
+            candidates="${candidates} ${m}${direct_url}"
+        done
+    fi
+
+    for cand in $candidates; do
+        case " $tried " in
+            *" $cand "*) continue ;;
+        esac
+        tried="$tried $cand"
+        rm -f "$out"
+        if download_file "$cand" "$out" 2>/dev/null; then
+            if [ -n "$expected_sha" ]; then
+                actual_sha="$(sha256_file "$out")"
+                if [ -z "$actual_sha" ] && [ "$cand" != "$direct_url" ]; then
+                    rm -f "$out"
+                    continue
+                fi
+                if [ -n "$actual_sha" ] && [ "$actual_sha" != "$expected_sha" ]; then
+                    rm -f "$out"
+                    continue
+                fi
+            elif [ "$allow_fallback" = "1" ]; then
+                # Manifest download: verify we got valid JSON with a platform url before accepting mirror
+                if [ -z "$(parse_manifest_field "$out" "url")" ]; then
+                    rm -f "$out"
+                    continue
+                fi
+            fi
+            return 0
+        fi
+    done
+    rm -f "$out"
+    return 1
 }
 
 sha256_file() {
@@ -104,8 +178,8 @@ main() {
         archive_url="https://github.com/${REPO}/releases/download/v${ver}/gpu-share-manager-linux-v${ver}.tar.gz"
     else
         manifest_path="$TMP_DIR/manifest.json"
-        if ! download_file "https://github.com/${REPO}/releases/latest/download/manifest.json" "$manifest_path" 2>/dev/null; then
-            download_file "https://raw.githubusercontent.com/${REPO}/main/manifest.json" "$manifest_path" \
+        if ! download_with_mirrors "https://github.com/${REPO}/releases/latest/download/manifest.json" "$manifest_path" "" "1"; then
+            download_with_mirrors "https://raw.githubusercontent.com/${REPO}/main/manifest.json" "$manifest_path" "" "1" \
                 || die "Failed to fetch release manifest from GitHub. Manual download: https://github.com/${REPO}/releases/latest"
         fi
         archive_url="$(parse_manifest_field "$manifest_path" "url")"
@@ -119,15 +193,12 @@ main() {
 
     archive_path="$TMP_DIR/gpu-share-manager-linux.tar.gz"
     printf 'Downloading %s ...\n' "$archive_url"
-    download_file "$archive_url" "$archive_path" \
-        || die "Download failed. Manual download: https://github.com/${REPO}/releases/latest"
-
+    allow_asset_mirror=0
     if [ -n "$expected_sha" ]; then
-        actual_sha="$(sha256_file "$archive_path")"
-        if [ -n "$actual_sha" ] && [ "$actual_sha" != "$expected_sha" ]; then
-            die "SHA256 mismatch (expected $expected_sha, got $actual_sha). Aborting."
-        fi
+        allow_asset_mirror=1
     fi
+    download_with_mirrors "$archive_url" "$archive_path" "$expected_sha" "$allow_asset_mirror" \
+        || die "Download or SHA256 verification failed. Manual download: https://github.com/${REPO}/releases/latest"
 
     extract_dir="$TMP_DIR/extract"
     mkdir -p "$extract_dir"

@@ -8,3 +8,10 @@ MANIFEST_URLS = (
     f"https://raw.githubusercontent.com/{GITHUB_REPO}/main/manifest.json",
 )
 RELEASE_PAGE_URL = f"https://github.com/{GITHUB_REPO}/releases"
+# Curated HTTPS GitHub release mirrors used ONLY as fallback after direct GitHub fails,
+# and ONLY when strict SHA256 verification is enforced on downloaded binaries.
+GITHUB_MIRROR_PREFIXES = (
+    "https://cdn.gh-proxy.org/",
+    "https://hk.gh-proxy.org/",
+    "https://ghproxy.net/",
+)

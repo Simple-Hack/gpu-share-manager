@@ -37,9 +37,6 @@ def cmd_pack(root_dir: str, out_zip: str, embed_py_zip: str = "", uninstall_exe:
             if p.is_file():
                 rel = p.relative_to(root).as_posix()
                 files.append((p, rel))
-    for p in sorted((root / "docs").glob("*.md")):
-        if p.is_file():
-            files.append((p, p.name))
     lic = root / "LICENSE"
     if lic.is_file():
         files.append((lic, "LICENSE"))
@@ -122,10 +119,7 @@ def cmd_pack_linux(root_dir: str, out_tar: str, version: str):
             if p.is_file():
                 rel = p.relative_to(root).as_posix()
                 entries.append((p, f"{prefix}/{rel}", 0o644))
-    for p in sorted((root / "docs").glob("*.md")):
-        if p.is_file():
-            entries.append((p, f"{prefix}/docs/{p.name}", 0o644))
-    for extra in ("LICENSE", "README.md", "README_EN.md"):
+    for extra in ("LICENSE",):
         ep = root / extra
         if ep.is_file():
             entries.append((ep, f"{prefix}/{extra}", 0o644))
@@ -153,6 +147,7 @@ def cmd_manifest(root_dir: str, setup_exe: str, linux_tar: str, version: str, re
         "- 左侧边栏大幅精简：授权记录压缩为清爽 2 行卡片防截断，低频项统一收进左下角独立「设置」中心（主题色、深色模式、开机自启、自动恢复、Tailscale 分享、版本更新与 GitHub）。",
         "- 新增开机自启与可选自动恢复：Windows 支持开机静默启动到托盘持续监控（卸载自动清理），Linux 支持切换 systemd --user 自启；可选开启「启动时自动恢复未关闭的授权」，仅恢复因关机/重启/异常退出中断且未过期的授权（原连接码直接复用，手动撤销或彻底退出绝不恢复）。",
         "- 连接与易用性优化：修复 EasyTier 与 VS Code Remote-SSH 连通、运行中动态加卡立即刷新、新增自定义主机别名与远端目录自动补全、编辑页右上角快捷返回，并精简上手教程与文档。",
+        "- 更新与下载加速：Windows 桌面端支持无向导原地直更；新增跨平台 `gpu-share update --apply` 一键原地升级，支持直连 GitHub 4 线程加速与受 SHA256 校验保护的镜像保底。",
     ])
     win_url = f"https://github.com/{repo}/releases/download/v{version}/{setup_path.name}"
     lin_url = f"https://github.com/{repo}/releases/download/v{version}/{linux_path.name}"

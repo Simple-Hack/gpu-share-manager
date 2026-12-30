@@ -13,7 +13,31 @@
     } catch { }
 
     $repo = if ($env:GPU_SHARE_REPO) { $env:GPU_SHARE_REPO.Trim() } else { 'paperlark/gpu-share-manager' }
+    $fallbackMirrors = @(
+        'https://cdn.gh-proxy.org/',
+        'https://hk.gh-proxy.org/',
+        'https://ghproxy.net/'
+    )
     $appExeName = "GPU $([char]0x5171)$([char]0x4EAB)$([char]0x7BA1)$([char]0x7406)$([char]0x5668).exe"
+
+    function Get-CandidateUrls([string]$directUrl, [bool]$allowFallback) {
+        $list = New-Object System.Collections.Generic.List[string]
+        $rawMirror = if ($env:GPU_SHARE_MIRROR) { $env:GPU_SHARE_MIRROR.Trim() } else { '' }
+        $lowMirror = $rawMirror.ToLowerInvariant()
+        $enableFallbacks = ($lowMirror -notin @('none', 'off', 'direct', '0', 'false'))
+        if ($rawMirror -and $rawMirror.StartsWith('https://', [System.StringComparison]::OrdinalIgnoreCase)) {
+            $pref = $rawMirror.TrimEnd('/') + '/'
+            $list.Add($pref + $directUrl)
+        }
+        $list.Add($directUrl)
+        if ($allowFallback -and $enableFallbacks) {
+            foreach ($m in $fallbackMirrors) {
+                $cand = $m + $directUrl
+                if (-not $list.Contains($cand)) { $list.Add($cand) }
+            }
+        }
+        return $list
+    }
 
     function Get-TargetDir {
         if ($env:GPU_SHARE_DIR -and $env:GPU_SHARE_DIR.Trim()) {
@@ -81,16 +105,25 @@
             "https://github.com/$repo/releases/latest/download/manifest.json",
             "https://raw.githubusercontent.com/$repo/main/manifest.json"
         )
-        foreach ($mUrl in $manifestUrls) {
+        $mCandidates = New-Object System.Collections.Generic.List[string]
+        foreach ($mBase in $manifestUrls) {
+            foreach ($cand in (Get-CandidateUrls $mBase $true)) {
+                if (-not $mCandidates.Contains($cand)) { $mCandidates.Add($cand) }
+            }
+        }
+        foreach ($mUrl in $mCandidates) {
             try {
-                $resp = Invoke-WebRequest -UseBasicParsing -Uri $mUrl -TimeoutSec 15
+                $resp = Invoke-WebRequest -UseBasicParsing -Uri $mUrl -TimeoutSec 10
                 $text = if ($resp.Content -is [byte[]]) {
                     [System.Text.Encoding]::UTF8.GetString($resp.Content)
                 } else {
                     [string]$resp.Content
                 }
-                $manifest = $text.TrimStart([char]0xFEFF) | ConvertFrom-Json
-                if ($manifest) { break }
+                $parsed = $text.TrimStart([char]0xFEFF) | ConvertFrom-Json
+                if ($parsed -and $parsed.latest) {
+                    $manifest = $parsed
+                    break
+                }
             } catch { }
         }
         if (-not $manifest) {
@@ -117,14 +150,31 @@
     $tmpExe = Join-Path $targetDir ".gpu-share-setup-$PID.exe"
     try {
         Write-Host "Downloading GPU Share Manager v$version ..." -ForegroundColor Cyan
-        Invoke-WebRequest -UseBasicParsing -Uri $installerUrl -OutFile $tmpExe -TimeoutSec 120
-
-        if ($expectedSha -and $expectedSha.Trim()) {
-            $actualSha = (Get-FileHash -LiteralPath $tmpExe -Algorithm SHA256).Hash.ToLowerInvariant()
-            $wantSha = $expectedSha.Trim().ToLowerInvariant()
-            if ($actualSha -ne $wantSha) {
-                throw "SHA256 mismatch (expected $wantSha, got $actualSha). Aborting."
+        $wantSha = if ($expectedSha -and $expectedSha.Trim() -match '^[0-9a-fA-F]{64}$') { $expectedSha.Trim().ToLowerInvariant() } else { '' }
+        $dlCandidates = Get-CandidateUrls $installerUrl ([bool]$wantSha)
+        $dlOk = $false
+        $lastErr = ''
+        foreach ($dlUrl in $dlCandidates) {
+            try {
+                if (Test-Path -LiteralPath $tmpExe) { Remove-Item -LiteralPath $tmpExe -Force -ErrorAction SilentlyContinue }
+                Invoke-WebRequest -UseBasicParsing -Uri $dlUrl -OutFile $tmpExe -TimeoutSec 120
+                if ($wantSha) {
+                    $actualSha = (Get-FileHash -LiteralPath $tmpExe -Algorithm SHA256).Hash.ToLowerInvariant()
+                    if ($actualSha -ne $wantSha) {
+                        Remove-Item -LiteralPath $tmpExe -Force -ErrorAction SilentlyContinue
+                        $lastErr = "SHA256 mismatch from $dlUrl (expected $wantSha, got $actualSha)"
+                        continue
+                    }
+                }
+                $dlOk = $true
+                break
+            } catch {
+                $lastErr = $_.Exception.Message
+                continue
             }
+        }
+        if (-not $dlOk) {
+            throw "Download or SHA256 verification failed ($lastErr). Manual download: https://github.com/$repo/releases/latest"
         }
 
         Write-Host "Installing to $targetDir ..." -ForegroundColor Cyan

@@ -2136,7 +2136,7 @@ document.getElementById('btnCheckUpdate').onclick = async () => {
     toast('正在检查 GitHub 最新版本…');
     const u = await api('GET', '/api/update');
     if (u.has_update) {
-      if (confirm(`发现新版本 v${u.latest}（当前 v${u.current}）\n${u.message || ''}\n\n是否打开发布页下载？`)) {
+      if (confirm(`发现新版本 v${u.latest}（当前 v${u.current}）\n${u.message || ''}\n\n终端一键原地更新（保留 data/）：gpu-share update --apply\n是否打开发布页查看？`)) {
         window.open(u.release_url, '_blank');
       }
     } else { toast(`当前已是最新版本 v${u.current}`); }

@@ -752,19 +752,98 @@ def cmd_check(args):
     print(json.dumps({"ok": True, "messages": output.getvalue().splitlines()}, ensure_ascii=False))
 
 
+def _count_active_leases() -> int:
+    try:
+        st = daemon_mod.daemon_request("GET", "/api/state", timeout=3.0)
+        rows = st.get("rows") or []
+        return sum(1 for r in rows if (r.get("state") or "") not in CLOSED)
+    except Exception:
+        pass
+    count = 0
+    hosts_dir = hosts_store.data_dir() / "hosts"
+    if hosts_dir.is_dir():
+        for hist in hosts_dir.glob("*/history.json"):
+            try:
+                raw = json.loads(hist.read_text(encoding="utf-8-sig"))
+                items = raw.values() if isinstance(raw, dict) else (raw if isinstance(raw, list) else ())
+                count += sum(1 for r in items if isinstance(r, dict) and (r.get("state") or "") not in CLOSED)
+            except Exception:
+                continue
+    return count
+
+
 def cmd_update(args):
-    info = updater.check_for_update()
-    def show(d):
-        if d["has_update"]:
-            print(f"发现新版本 v{d['latest']}（当前 v{d['current']}）{' [必须升级]' if d['force'] else ''}")
-            if d.get("message"):
-                print("  " + d["message"])
-            if d.get("installer_url"):
-                print("  下载地址: " + d["installer_url"])
-            print("  发布页面: " + d["release_url"])
+    mirror = getattr(args, "mirror", None)
+    if not getattr(args, "apply", False):
+        info = updater.check_for_update(mirror=mirror)
+        def show(d):
+            if d["has_update"]:
+                print(f"发现新版本 v{d['latest']}（当前 v{d['current']}）{' [必须升级]' if d['force'] else ''}")
+                if d.get("message"):
+                    print("  " + d["message"])
+                print("  一键更新: gpu-share update --apply")
+                if d.get("installer_url"):
+                    print("  下载地址: " + d["installer_url"])
+                print("  发布页面: " + d["release_url"])
+            else:
+                print(f"当前已是最新版本 v{d['current']}（平台：{d.get('platform')}）。")
+        _out(args, info, show)
+        return
+
+    is_tty = not getattr(args, "json", False) and hasattr(sys.stderr, "isatty") and sys.stderr.isatty()
+    last_draw = [0.0]
+    drew_bar = [False]
+
+    def on_progress(done_bytes: int, total_bytes: int):
+        if not is_tty:
+            return
+        now = time.monotonic()
+        if done_bytes < total_bytes and now - last_draw[0] < 0.15:
+            return
+        last_draw[0] = now
+        drew_bar[0] = True
+        done_mb = done_bytes / (1024 * 1024)
+        if total_bytes > 0:
+            tot_mb = total_bytes / (1024 * 1024)
+            pct = min(100, int(done_bytes * 100 / total_bytes))
+            sys.stderr.write(f"\r  正在下载更新：{done_mb:.1f} / {tot_mb:.1f} MB ({pct}%)")
         else:
-            print(f"当前已是最新版本 v{d['current']}（平台：{d.get('platform')}）。")
-    _out(args, info, show)
+            sys.stderr.write(f"\r  正在下载更新：{done_mb:.1f} MB")
+        sys.stderr.flush()
+
+    try:
+        res = updater.apply_update(
+            install_dir=(args.dir or None),
+            force=bool(args.force),
+            mirror=mirror,
+            threads=args.threads,
+            no_gui=bool(args.no_gui or args.json),
+            active_leases_count=_count_active_leases(),
+            progress_cb=on_progress if is_tty else None,
+        )
+    finally:
+        if drew_bar[0]:
+            sys.stderr.write("\n")
+            sys.stderr.flush()
+
+    def show_applied(d):
+        if d.get("up_to_date"):
+            print(f"当前已是最新版本 v{d['current']}，无需升级（如需强制覆盖重装请加 --force）。")
+            return
+        dl = d.get("download") or {}
+        src_desc = f"镜像 {dl['used_mirror']}" if dl.get("used_mirror") else "GitHub 直连"
+        th_desc = f"{dl.get('threads', 1)} 线程"
+        if d.get("detached"):
+            print(
+                f"已校验 v{d['latest']}（{src_desc} · {th_desc} · {dl.get('elapsed', 0)}s），"
+                f"正在原地替换 {d['install_dir']}（自动保留 data\\）..."
+            )
+        else:
+            print(
+                f"已原地升级至 v{d['latest']}（目录：{d['install_dir']}，已完整保留 data/；"
+                f"{src_desc} · {th_desc} · {dl.get('elapsed', 0)}s）。"
+            )
+    _out(args, res, show_applied)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -937,7 +1016,14 @@ def build_parser() -> argparse.ArgumentParser:
     pchk.add_argument("targets", nargs="*")
     pchk.set_defaults(fn=cmd_check)
 
-    sub.add_parser("update", parents=[common], help="检查 GitHub 最新版本").set_defaults(fn=cmd_update)
+    pupd = sub.add_parser("update", parents=[common], help="检查 GitHub 最新版本，支持 --apply 一键原地升级")
+    pupd.add_argument("--apply", action="store_true", help="自动下载、校验 SHA256 并原地替换升级（完整保留 data/）")
+    pupd.add_argument("--force", action="store_true", help="强制覆盖重装当前版本，或在存在活跃授权时强制重启升级")
+    pupd.add_argument("--mirror", default=None, help="自定义 HTTPS GitHub 镜像前缀（传 direct 禁用保底镜像）")
+    pupd.add_argument("--threads", type=int, default=updater.DEFAULT_DOWNLOAD_THREADS, help="下载并发线程数（1-8，默认 4）")
+    pupd.add_argument("--dir", default="", help="可选：指定要原地升级的安装目录")
+    pupd.add_argument("--no-gui", action="store_true", help="[Windows] 静默原地升级，不弹出更新进度窗")
+    pupd.set_defaults(fn=cmd_update)
     return p
 
 
