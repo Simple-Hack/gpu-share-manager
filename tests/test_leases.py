@@ -250,3 +250,13 @@ class LeaseTests(LocalCase):
         self.assertTrue(self.core.get_state()["settings"]["auto_resume"])
         res2 = self.core.update_settings({"auto_resume": False})
         self.assertFalse(res2["settings"]["auto_resume"])
+
+    def test_updater_prefers_atomic_release_manifest_first(self):
+        import updater
+        self.assertTrue(updater.MANIFEST_URLS[0].endswith("/releases/latest/download/manifest.json"))
+        ev = updater.evaluate_manifest(
+            {"latest": "1.1.0", "force": False, "installer_url": "https://example.com/setup.exe"},
+            current_version="1.0.0",
+        )
+        self.assertTrue(ev["has_update"])
+        self.assertFalse(ev["force"])

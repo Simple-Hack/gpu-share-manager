@@ -104,8 +104,8 @@ main() {
         archive_url="https://github.com/${REPO}/releases/download/v${ver}/gpu-share-manager-linux-v${ver}.tar.gz"
     else
         manifest_path="$TMP_DIR/manifest.json"
-        if ! download_file "https://raw.githubusercontent.com/${REPO}/main/manifest.json" "$manifest_path" 2>/dev/null; then
-            download_file "https://github.com/${REPO}/releases/latest/download/manifest.json" "$manifest_path" \
+        if ! download_file "https://github.com/${REPO}/releases/latest/download/manifest.json" "$manifest_path" 2>/dev/null; then
+            download_file "https://raw.githubusercontent.com/${REPO}/main/manifest.json" "$manifest_path" \
                 || die "Failed to fetch release manifest from GitHub. Manual download: https://github.com/${REPO}/releases/latest"
         fi
         archive_url="$(parse_manifest_field "$manifest_path" "url")"

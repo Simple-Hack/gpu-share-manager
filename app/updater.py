@@ -128,7 +128,12 @@ def evaluate_manifest(manifest: dict, current_version: str = APP_VERSION, *, now
 
 def fetch_manifest(urls=MANIFEST_URLS, timeout: float = 6.0) -> dict:
     last_err = None
-    headers = {"User-Agent": f"GPUShareManager/{APP_VERSION}", "Accept": "application/json"}
+    headers = {
+        "User-Agent": f"GPUShareManager/{APP_VERSION}",
+        "Accept": "application/json",
+        "Cache-Control": "no-cache",
+        "Pragma": "no-cache",
+    }
     for url in urls:
         req = urllib.request.Request(url, headers=headers)
         try:

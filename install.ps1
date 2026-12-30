@@ -78,8 +78,8 @@
     } else {
         $manifest = $null
         $manifestUrls = @(
-            "https://raw.githubusercontent.com/$repo/main/manifest.json",
-            "https://github.com/$repo/releases/latest/download/manifest.json"
+            "https://github.com/$repo/releases/latest/download/manifest.json",
+            "https://raw.githubusercontent.com/$repo/main/manifest.json"
         )
         foreach ($mUrl in $manifestUrls) {
             try {

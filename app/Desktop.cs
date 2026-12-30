@@ -1710,13 +1710,15 @@ public class Desk {
             updateDownloading=false;
             string dlErr=m.ContainsKey("error")?Convert.ToString(m["error"]):"";
             if(!string.IsNullOrEmpty(dlErr)){
+                latestUpdate=null;
+                updateForced=false;
                 updateStatusText="v"+AppPaths.AppVersion+" · 重试更新";
                 UpdateVersionBadge();
                 Alert("下载更新失败："+dlErr);
                 break;
             }
             string installerPath=Convert.ToString(m["path"]);
-            Status("安装包已校验通过，正在启动升级向导…");
+            Status("安装包已校验通过，正在原地更新并重启…");
             try{
                 Process.Start(new ProcessStartInfo(installerPath,"--upgrade \""+AppPaths.AppDir.TrimEnd('\\')+"\""){UseShellExecute=true});
                 quitting=true;w.Close();
