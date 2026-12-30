@@ -596,7 +596,6 @@ public class Desk {
         );
         foreach(string id in new[]{"AuthTab","FileTab","MonitorTab","HostsTab","BorrowerTab","GuideTab"})E<RadioButton>(id).Checked+=(s,e)=>Page();
         w.IsVisibleChanged+=(s,e)=>{if(monitor!=null)monitor.SetVisible(w.IsVisible);};
-        w.LocationChanged+=(s,e)=>{if(monitor!=null)monitor.NotifyMoved();};
         Btn("Create").IsEnabled=false;
         UpdateVersionBadge();
         E<CheckBox>("Forever").Click+=(s,e)=>Enable();

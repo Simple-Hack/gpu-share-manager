@@ -205,7 +205,6 @@
       </DockPanel>
      </Border>
      <Grid Grid.Row="1">
-      <ContentControl Name="BrowserSlot" HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch"/>
       <Border Name="Overlay" Background="{DynamicResource Inset}" Padding="24">
        <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center" MaxWidth="480">
         <TextBlock Name="OverlayTitle" FontSize="16" FontWeight="SemiBold" HorizontalAlignment="Center" Text="正在读取外部 report.html…"/>

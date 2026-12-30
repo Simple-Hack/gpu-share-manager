@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "latest": "1.1.0",
-  "released_at": "2026-12-30T13:59:38Z",
+  "released_at": "2026-12-30T14:07:06Z",
   "channel": "stable",
   "force": false,
   "force_below": null,
@@ -12,18 +12,18 @@
   "release_url": "https://github.com/paperlark/gpu-share-manager/releases/tag/v1.1.0",
   "installer_name": "GPUShareManager-Setup-v1.1.0.exe",
   "installer_url": "https://github.com/paperlark/gpu-share-manager/releases/download/v1.1.0/GPUShareManager-Setup-v1.1.0.exe",
-  "installer_sha256": "90f3b1698f0ffe1a2ef275563eccdfb4263514113850cfab0d8b78e6e2340780",
+  "installer_sha256": "e2352aefc3235fb86dee3b52ed2cca23b1427b18d78d31373cb697acc752257a",
   "platforms": {
     "windows": {
       "name": "GPUShareManager-Setup-v1.1.0.exe",
       "url": "https://github.com/paperlark/gpu-share-manager/releases/download/v1.1.0/GPUShareManager-Setup-v1.1.0.exe",
-      "sha256": "90f3b1698f0ffe1a2ef275563eccdfb4263514113850cfab0d8b78e6e2340780",
-      "size": 26006016
+      "sha256": "e2352aefc3235fb86dee3b52ed2cca23b1427b18d78d31373cb697acc752257a",
+      "size": 25997824
     },
     "linux": {
       "name": "gpu-share-manager-linux-v1.1.0.tar.gz",
       "url": "https://github.com/paperlark/gpu-share-manager/releases/download/v1.1.0/gpu-share-manager-linux-v1.1.0.tar.gz",
-      "sha256": "b52976bc24bcac3e029fdcf536614d4a9aaa7608e1017fb96649174af54c820f",
+      "sha256": "5bdf6109a39acd268d356b271780ba277e20a902a72473f157b0599fc2b82132",
       "size": 195903
     }
   }

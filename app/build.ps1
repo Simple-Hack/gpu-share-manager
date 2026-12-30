@@ -9,6 +9,6 @@ try {
   '/resource:desktop.xaml,desktop.xaml','/resource:Files.xaml,Files.xaml','/resource:Monitor.xaml,Monitor.xaml','/resource:Hosts.xaml,Hosts.xaml','/resource:Borrower.xaml,Borrower.xaml','/resource:Tutorial.xaml,Tutorial.xaml'
  )
  $args0+=@('/target:winexe','/out:..\GPU 共享管理器.exe')
- & "$fx\csc.exe" @args0 AppPaths.cs Desktop.cs Files.cs Monitor.cs Hosts.cs Borrower.cs Tutorial.cs WebViewHost.cs Appearance.cs TrayHost.cs
+ & "$fx\csc.exe" @args0 AppPaths.cs Desktop.cs Files.cs Monitor.cs Hosts.cs Borrower.cs Tutorial.cs Appearance.cs TrayHost.cs
  if($LASTEXITCODE -ne 0){throw 'build failed'}
 }finally{Pop-Location}

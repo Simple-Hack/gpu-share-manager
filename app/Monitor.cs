@@ -21,11 +21,9 @@ public class MonitorDesk {
     static string Read(string n) { using (var s = new StreamReader(Assembly.GetExecutingAssembly().GetManifestResourceStream(n))) return s.ReadToEnd(); }
     readonly Window w;
     public readonly UserControl View;
-    WebViewHost web;
     Process proc;
     DispatcherTimer autoTimer;
-    bool closing, waiting, active, webFailed, buildingTargets, buildingGpuFilter, showingExternal;
-    string webError = "";
+    bool closing, waiting, active, buildingTargets, buildingGpuFilter, showingExternal;
     string currentKey = ""; // "host:<id>" or "link:<alias>"
     string cachedReport = "";
     int reqSeq;
@@ -301,8 +299,7 @@ public class MonitorDesk {
         UpdateButtons();
         if (showingExternal) {
             if (!string.IsNullOrEmpty(cachedReport) && File.Exists(cachedReport)) {
-                EnsureWebView();
-                if (web != null) { web.NavigateFile(cachedReport); HideOverlay(); }
+                ShowOverlay("已拉取外部 report.html", "点击右上角「浏览器打开」即可在系统浏览器中查看完整报告。\n" + cachedReport);
             } else {
                 FetchExternal(false);
             }
@@ -312,24 +309,7 @@ public class MonitorDesk {
     void ApplyViewMode() {
         E<FrameworkElement>("LiveDashboard").Visibility = showingExternal ? Visibility.Collapsed : Visibility.Visible;
         E<FrameworkElement>("ExternalReportView").Visibility = showingExternal ? Visibility.Visible : Visibility.Collapsed;
-        if (web != null) {
-            bool showWeb = showingExternal && active && w.IsVisible && E<FrameworkElement>("Overlay").Visibility != Visibility.Visible;
-            web.SetVisible(showWeb);
-        }
         B("ToggleExternalBtn").Content = showingExternal ? "← 返回实时监控" : "历史 report.html";
-    }
-
-    void EnsureWebView() {
-        if (web != null || webFailed) return;
-        web = new WebViewHost();
-        web.Failed += msg => w.Dispatcher.BeginInvoke(new Action(() => {
-            webFailed = true;
-            webError = msg;
-            if (web != null) { web.SetVisible(false); web.CloseNow(); web = null; }
-            E<ContentControl>("BrowserSlot").Content = null;
-            ShowOverlay("内嵌浏览器不可用", msg);
-        }));
-        E<ContentControl>("BrowserSlot").Content = web;
     }
 
     public void Activate(bool show) {
@@ -341,19 +321,11 @@ public class MonitorDesk {
             if (entering && !showingExternal && !waiting) FetchLive(false);
         } else {
             if (autoTimer != null) autoTimer.Stop();
-            if (web != null) web.SetVisible(false);
         }
     }
 
     public void SetVisible(bool show) {
         if (show && active && !showingExternal && !waiting) FetchLive(false);
-        if (web != null) {
-            web.SetVisible(show && active && showingExternal && E<FrameworkElement>("Overlay").Visibility != Visibility.Visible);
-        }
-    }
-
-    public void NotifyMoved() {
-        if (web != null && active && showingExternal) web.NotifyMoved();
     }
 
     int SelectedDays() {
@@ -401,12 +373,6 @@ public class MonitorDesk {
         T("OverlayTitle").Text = title;
         T("OverlayBody").Text = body;
         E<FrameworkElement>("Overlay").Visibility = Visibility.Visible;
-        if (web != null) web.SetVisible(false);
-    }
-
-    void HideOverlay() {
-        E<FrameworkElement>("Overlay").Visibility = Visibility.Collapsed;
-        if (web != null && active && showingExternal && w.IsVisible) web.SetVisible(true);
     }
 
     void OpenExternal() {
@@ -570,12 +536,7 @@ public class MonitorDesk {
 
         if (!missing && !string.IsNullOrEmpty(file) && File.Exists(file)) {
             cachedReport = file;
-            if (!webFailed) {
-                EnsureWebView();
-                if (web != null) { web.NavigateFile(file); HideOverlay(); }
-            } else {
-                ShowOverlay("已拉取 report.html（请点右上角浏览器打开）", webError);
-            }
+            ShowOverlay("已拉取外部 report.html", "点击右上角「浏览器打开」即可在系统浏览器中查看完整报告。\n" + file);
         } else {
             cachedReport = "";
             ShowOverlay("组机未找到 report.html", "预期路径：" + expected + "\n可点左上角返回「内置实时监控」，不依赖任何服务端脚本。");
@@ -1452,7 +1413,6 @@ public class MonitorDesk {
     public void Stop() {
         closing = true;
         if (autoTimer != null) autoTimer.Stop();
-        if (web != null) { web.CloseNow(); web = null; }
         if (proc != null && !proc.HasExited) {
             try { proc.StandardInput.Close(); } catch { }
         }
