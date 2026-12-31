@@ -15,7 +15,7 @@ REMOTE = Path(__file__).with_name('file_probe.py')
 
 
 def emit(kind, **kw):
-    print(json.dumps(dict(kind=kind, **kw), ensure_ascii=True), flush=True)
+    print(json.dumps(dict(kind=kind, **kw), ensure_ascii=True, separators=(",", ":")), flush=True)
 
 
 @hosts_store.snapshot_directory()

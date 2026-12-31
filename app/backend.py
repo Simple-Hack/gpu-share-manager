@@ -13,7 +13,7 @@ _send_lock = threading.Lock()
 
 
 def send(kind, **fields):
-    line = json.dumps(dict(kind=kind, **fields), ensure_ascii=True) + "\n"
+    line = json.dumps(dict(kind=kind, **fields), ensure_ascii=True, separators=(",", ":")) + "\n"
     with _send_lock:
         out.write(line)
         out.flush()
@@ -25,6 +25,35 @@ def commands(q):
             q.put(json.loads(line.lstrip("\ufeff")))
     finally:
         q.put({"op": "quit"})
+
+
+def _publish_updates(managers, refresh):
+    """Coalesce queued row changes. The desktop needs fresh state before each group of replies."""
+    replies = []
+
+    def publish():
+        refresh()
+        for kind, fields in replies:
+            send(kind, **fields)
+        replies.clear()
+
+    changed = False
+    for manager in managers:
+        # This loop is the only consumer. Defer new arrivals to the next pass
+        # so a busy manager cannot starve commands or the other hosts.
+        for _ in range(manager.events.qsize()):
+            kind, msg = manager.events.get_nowait()
+            if kind in ("error", "warn"):
+                if changed:
+                    publish()
+                send(kind, text=manager.target + " · " + msg)
+            elif kind in ("live", "adjusted", "resumed"):
+                replies.append((kind, {"unit": msg}))
+            elif kind in ("gpus_adjusted", "backup_attached"):
+                replies.append((kind, json.loads(msg)))
+            changed = True
+    if changed:
+        publish()
 
 
 def main():
@@ -130,22 +159,7 @@ def main():
                     run_bg(_poll_et)
                 elif et_stats_cache:
                     et_stats_cache.clear()
-            for manager in list(managers.values()):
-                while not manager.events.empty():
-                    kind, msg = manager.events.get()
-                    if kind == "error":
-                        send("error", text=manager.target + " · " + msg)
-                    elif kind == "warn":
-                        send("warn", text=manager.target + " · " + msg)
-                    refresh()
-                    if kind in ("live", "adjusted", "resumed"):
-                        send(kind, unit=msg)
-                    elif kind == "gpus_adjusted":
-                        info = json.loads(msg)
-                        send("gpus_adjusted", **info)
-                    elif kind == "backup_attached":
-                        info = json.loads(msg)
-                        send("backup_attached", **info)
+            _publish_updates(list(managers.values()), refresh)
             try:
                 data = q.get(timeout=.16)
             except queue.Empty:

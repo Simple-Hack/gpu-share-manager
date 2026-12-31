@@ -11,7 +11,7 @@ import platform_compat
 
 
 class DesktopStartupTests(LocalCase):
-    def run_desktop(self, *commands):
+    def run_desktop(self, *commands, setup=""):
         # Keep optional features out of startup without a wall-clock threshold in CI.
         script = """
 import sys
@@ -19,8 +19,8 @@ sys.path.insert(0, sys.argv[1])
 for name in ('asyncio', 'easytier_engine', 'ssh_scanner', 'updater'):
     sys.modules[name] = None
 import backend
-backend.main()
 """
+        script += setup + "\nbackend.main()"
         monitor = hosts_store.data_dir() / "monitor"
         monitor.mkdir(parents=True, exist_ok=True)
         with (monitor / "sampler.lock").open("a+b") as lock:
@@ -36,6 +36,30 @@ backend.main()
         self.assertEqual((first["kind"], first["hosts"], first["rows"]), ("state", [], []))
         self.assertEqual(attached["available"], ["lab"])
         self.assertEqual(saved, {"kind": "host_saved", "id": "lab"})
+
+    def test_burst_refreshes_once_before_replies_and_preserves_errors(self):
+        hosts_store.save_hosts({"lab": self.host})
+        messages = self.run_desktop(setup="""
+import lease_state
+attach = lease_state.attach_managers
+def with_events(managers, *args):
+    hosts = attach(managers, *args)
+    events = managers["lab"].events
+    for event in [("row", "a"), ("adjusted", "a"), ("row", "a"),
+                  ("gpus_adjusted", '{"unit":"b","gpus":"0"}'), ("row", "b"),
+                  ("error", "retry"), ("ready", ""), ("warn", "busy"), ("resumed", "c")]:
+        events.put(event)
+    return hosts
+lease_state.attach_managers = with_events
+""")
+        self.assertEqual([m["kind"] for m in messages],
+                         ["state", "state", "adjusted", "gpus_adjusted", "error",
+                          "state", "warn", "state", "resumed"])
+        self.assertEqual(messages[2]["unit"], "a")
+        self.assertEqual(messages[3], {"kind": "gpus_adjusted", "unit": "b", "gpus": "0"})
+        self.assertEqual(messages[4]["text"], "lab · retry")
+        self.assertEqual(messages[6]["text"], "lab · busy")
+        self.assertEqual(messages[8]["unit"], "c")
 
     def test_first_state_includes_attached_history_and_aliases(self):
         hosts_store.save_hosts({"lab": self.host})
