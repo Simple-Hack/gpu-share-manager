@@ -1,11 +1,28 @@
 """Shared lease state and public fields for online and offline readers."""
+import json
+from pathlib import Path
+import re
+
 import hosts_store
 
+CONTROLLER = Path(__file__).resolve().parent / "gateway" / "access.py"
+GENERIC_PEER_HOSTS = {"device-of-shared-to-user", "shared-to-user", "localhost"}
+UNIT = re.compile(r"gpu-lease-[a-f0-9]{16}")
 CLOSED = {"已撤销", "已到期", "已停止"}
 _PRIVATE_FIELDS = (
     "public_key", "peer_id", "sealed_profile", "sealed_code", "sealed_et_room",
     "relay_ip", "ts_backup_peer_id", "ts_backup_bind", "workspace_origin",
 )
+
+
+def validate_unit(unit):
+    if not UNIT.fullmatch(unit):
+        raise ValueError("授权编号不合法，已停止操作。")
+    return unit
+
+
+def data_root(target):
+    return hosts_store.host_data_dir(target)
 
 
 def _strip_private(row):
@@ -29,9 +46,29 @@ def describe(error):
     return str(error)[:300] or "操作失败，请检查连接。"
 
 
-def _apply_alias(row, key, alias):
-    from request_info import is_generic_peer_host
+def is_generic_peer_host(name):
+    s = str(name or "").strip()
+    return (not s) or s.lower() in GENERIC_PEER_HOSTS
 
+
+def _aliases_file() -> Path:
+    return hosts_store.data_dir() / "device_aliases.json"
+
+
+def load_device_aliases() -> dict:
+    p = _aliases_file()
+    if not p.is_file():
+        return {}
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8-sig"))
+        if isinstance(raw, dict):
+            return {str(k).strip(): str(v).strip()[:32] for k, v in raw.items() if str(k).strip() and str(v).strip()}
+    except Exception:
+        pass
+    return {}
+
+
+def _apply_alias(row, key, alias):
     base = str(row.get(key + "_base") or "").strip()
     current = base or str(row.get(key) or "")
     if is_generic_peer_host(current) or alias.lower() == current.lower():
@@ -91,3 +128,58 @@ def state_lists(hosts, managers, aliases, *, include_transport):
     host_list = [dict(cfg, available=hid in managers, active_count=counts.get(hid, 0))
                  for hid, cfg in hosts.items()]
     return rows, host_list
+
+
+@hosts_store.snapshot_directory()
+def attach_managers(managers, locks, attach_errors, on_error):
+    """Lock each new target, then validate the registry once for the whole batch."""
+    def read_hosts():
+        try:
+            return hosts_store.load_hosts()
+        except Exception as exc:
+            on_error("读取主机配置 data/hosts.json 失败：" + describe(exc))
+            return {}
+
+    pending = {}
+    try:
+        hosts = read_hosts()
+        for target in hosts:
+            if target in managers:
+                continue
+            root = data_root(target)
+            root.mkdir(parents=True, exist_ok=True)
+            lock = (root / "manager.lock").open("a+b")
+            try:
+                hosts_store.lock_file_nonblocking(lock)
+            except OSError:
+                lock.close()
+                continue
+            pending[target] = (root, lock)
+        if not pending:
+            return hosts
+
+        # Other managers may have edited or deleted a target before its lock
+        # became ours. Only use configurations read after all locks are held.
+        hosts = read_hosts()
+        from leases import Manager
+        for target, (root, lock) in list(pending.items()):
+            if target not in hosts:
+                continue
+            try:
+                manager = Manager(root, target, config=hosts[target])
+            except Exception as exc:
+                msg = f"{target} 接管失败，其他主机不受影响：{describe(exc)}"
+                if attach_errors.get(target) != msg:
+                    attach_errors[target] = msg
+                    on_error(msg)
+                continue
+            attach_errors.pop(target, None)
+            locks[target] = lock
+            del pending[target]
+            managers[target] = manager
+            if manager.has_active():
+                manager.run_task(manager.recover)
+        return hosts
+    finally:
+        for _, lock in pending.values():
+            lock.close()

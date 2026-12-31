@@ -90,10 +90,30 @@ class HostTests(LocalCase):
             (hosts_store.data_dir() / "easytier" / core.name).touch()
             self.assertEqual(easytier_config.easytier_status()["source"], "data")
 
+    def test_fast_platform_hint_is_only_used_for_display(self):
+        with patch.object(os, "name", "nt"), \
+                patch.dict(os.environ, PROCESSOR_ARCHITEW6432="AMD64", PROCESSOR_ARCHITECTURE="x86"), \
+                patch("platform.machine", return_value="ARM64") as probe:
+            self.assertEqual(easytier_config.current_platform_key(for_display=True), ("windows", "x86_64"))
+            probe.assert_not_called()
+            self.assertEqual(easytier_config.current_platform_key(), ("windows", "aarch64"))
+            probe.assert_called_once_with()
+            os.environ.pop("PROCESSOR_ARCHITEW6432")
+            os.environ.pop("PROCESSOR_ARCHITECTURE")
+            self.assertEqual(easytier_config.current_platform_key(for_display=True), ("windows", "aarch64"))
+
     def test_snapshot_directory_is_scoped_to_each_request(self):
         with patch.dict(os.environ, GPU_MANAGER_DATA_DIR=str(self.root / "new")):
             self.assertEqual(self.core.get_state()["data_dir"], str(self.root / "new"))
         self.assertEqual(self.core.get_state()["data_dir"], str(self.root / "data"))
+
+    def test_lookup_does_not_copy_the_entire_lease_history(self):
+        self.add_manager()
+        self.record()
+        with patch.object(self.mgr, "snapshot", side_effect=AssertionError("full history copy")):
+            self.assertIs(self.core._find_manager(UNIT), self.mgr)
+            with self.assertRaises(ValueError):
+                self.core._find_manager("gpu-lease-bbbbbbbbbbbbbbbb")
 
     def test_persistent_write_failure_keeps_last_good_state(self):
         self.add_manager()

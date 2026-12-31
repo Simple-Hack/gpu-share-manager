@@ -4,7 +4,6 @@ import ipaddress
 import json
 import os
 from pathlib import Path
-import platform
 import re
 import shutil
 import sys
@@ -42,9 +41,17 @@ RELAY_URL_RE = re.compile(r"^(tcp|udp|ws|wss|quic|wg)://([A-Za-z0-9.\-\[\]:]+)(?
 
 # ---------------- Platform & Binary Discovery ----------------
 
-def current_platform_key():
+def current_platform_key(*, for_display=False):
     os_key = "windows" if os.name == "nt" else ("linux" if sys.platform.startswith("linux") else "")
-    mach = (platform.machine() or "").lower()
+    # On Windows platform.machine() can start WMI on the first UI poll. Use
+    # Python's WOW64-aware fallback for display only. Recheck before installing.
+    mach = ""
+    if for_display and os.name == "nt":
+        mach = os.environ.get("PROCESSOR_ARCHITEW6432") or os.environ.get("PROCESSOR_ARCHITECTURE")
+    if not mach:
+        import platform
+        mach = platform.machine()
+    mach = (mach or "").lower()
     if mach in ("amd64", "x86_64", "x64"):
         arch = "x86_64"
     elif mach in ("aarch64", "arm64"):
@@ -112,7 +119,7 @@ def find_easytier_binaries(*, for_display=False) -> tuple:
 def easytier_status() -> dict:
     core, cli, src = find_easytier_binaries(for_display=True)
     cfg = load_config()
-    pkey = current_platform_key()
+    pkey = current_platform_key(for_display=True)
     return {
         "ready": bool(core),
         "core_path": core,

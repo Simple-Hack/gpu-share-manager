@@ -60,6 +60,17 @@ def snapshot_directory():
         _snapshot_dir.reset(token)
 
 
+def lock_file_nonblocking(fp) -> None:
+    """Acquire an exclusive non-blocking lock on an open file object."""
+    if os.name == "nt":
+        import msvcrt
+        fp.seek(0)
+        msvcrt.locking(fp.fileno(), msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
 def tmp_dir() -> Path:
     p = data_dir() / "tmp"
     p.mkdir(parents=True, exist_ok=True)

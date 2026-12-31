@@ -4,13 +4,11 @@ import re
 import secrets
 import subprocess as sp
 import sys
-import tempfile
 import time
 from pathlib import Path
 
 import hosts_store
-from leases import CLOSED, gateway, validate_unit, data_root
-import platform_compat
+from lease_state import CLOSED, validate_unit, data_root
 
 PAGE = 100
 REMOTE = Path(__file__).with_name('file_probe.py')
@@ -70,6 +68,10 @@ class Inventory:
         self.disk_counts = {}
 
     def query(self, row, stamp=None, target_disk=None):
+        import tempfile
+        from leases import gateway
+        import platform_compat
+
         unit = validate_unit(row['unit'])
         if stamp is not None and not re.fullmatch('[0-9a-f]{64}', stamp):
             raise ValueError('请重新统计文件。')

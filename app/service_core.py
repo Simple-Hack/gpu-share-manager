@@ -1,5 +1,4 @@
 """Shared thread-safe service controller backing the cross-platform daemon, CLI, and Web UI."""
-from concurrent.futures import Future, TimeoutError as FutureTimeout
 from functools import partial
 import os
 from pathlib import Path
@@ -7,29 +6,19 @@ import subprocess as sp
 import threading
 import time
 
-import borrower_tools
-import easytier_engine
+from easytier_config import easytier_status, validate_relay_url
 import file_console
 import hosts_store
-from lease_state import CLOSED, describe, state_lists
-from leases import Manager, data_root, edit_host, refresh_inventory, validate_unit
+from lease_state import CLOSED, attach_managers, describe, load_device_aliases, state_lists, validate_unit
 import monitor_console
 import platform_compat
-from request_info import (
-    check_tailscale_peer,
-    lan_interfaces,
-    load_device_aliases,
-    save_device_alias,
-    tailscale_devices,
-    validate_lan_pair,
-)
-import ssh_scanner
-import updater
 from version import APP_VERSION, GITHUB_REPO
 
 
 def _confirmed(reply, timeout, operation):
     """只有对应操作完成后才能向 CLI / Web 返回成功。超时不取消仍在执行的远端操作。"""
+    from concurrent.futures import TimeoutError as FutureTimeout
+
     try:
         return reply.result(timeout=timeout)
     except FutureTimeout as exc:
@@ -89,38 +78,8 @@ class ServiceCore:
                 self.recent_errors = self.recent_errors[-30:]
 
     def attach_hosts(self) -> dict:
-        try:
-            hosts = hosts_store.load_hosts()
-        except Exception as exc:
-            self._record_error("读取主机配置 data/hosts.json 失败：" + describe(exc))
-            return {}
         with self._lock:
-            for target in list(hosts):
-                if target in self.managers:
-                    continue
-                root = data_root(target)
-                root.mkdir(parents=True, exist_ok=True)
-                lock = (root / "manager.lock").open("a+b")
-                try:
-                    platform_compat.lock_file_nonblocking(lock)
-                except OSError:
-                    lock.close()
-                    continue
-                try:
-                    manager = Manager(root, target)
-                except Exception as exc:
-                    lock.close()
-                    msg = f"{target} 接管失败，其他主机不受影响：{describe(exc)}"
-                    if self.attach_errors.get(target) != msg:
-                        self.attach_errors[target] = msg
-                        self._record_error(msg)
-                    continue
-                self.attach_errors.pop(target, None)
-                self.locks[target] = lock
-                self.managers[target] = manager
-                if any(r["state"] == "待核实" for r in manager.snapshot().values()):
-                    manager.run_task(manager.recover)
-        return hosts
+            return attach_managers(self.managers, self.locks, self.attach_errors, self._record_error)
 
     def _pump_loop(self):
         retry_at = time.monotonic() + 3.0
@@ -147,10 +106,10 @@ class ServiceCore:
                         self._record_error(f"{manager.target} · [安全拦截] {msg}")
             self._stop.wait(0.12)
 
-    def _find_manager(self, unit: str) -> Manager:
+    def _find_manager(self, unit: str):
         validate_unit(unit)
         with self._lock:
-            matches = [m for m in self.managers.values() if unit in m.snapshot()]
+            matches = [m for m in self.managers.values() if m.has_unit(unit)]
         if len(matches) != 1:
             raise ValueError("找不到唯一的授权记录，请刷新后重试。")
         return matches[0]
@@ -177,7 +136,7 @@ class ServiceCore:
             "github_repo": GITHUB_REPO,
             "platform": "windows" if platform_compat.IS_WINDOWS else "linux",
             "local_host_supported": platform_compat.IS_LINUX,
-            "easytier": easytier_engine.easytier_status(),
+            "easytier": easytier_status(),
             "settings": self.get_settings(),
             "recent_errors": errs,
         }
@@ -235,12 +194,16 @@ class ServiceCore:
     # ---------------- EasyTier ----------------
 
     def easytier_info(self, refresh: bool = False) -> dict:
+        import easytier_engine
+
         return {
-            "status": easytier_engine.easytier_status(),
+            "status": easytier_status(),
             "relays": easytier_engine.probe_relays(refresh=bool(refresh)),
         }
 
     def easytier_set_config(self, *, custom_relay=None, preferred_relay=None, default_lock_device=None) -> dict:
+        import easytier_engine
+
         cfg = easytier_engine.save_config(
             custom_relay=custom_relay,
             preferred_relay=preferred_relay,
@@ -248,7 +211,7 @@ class ServiceCore:
         )
         return {
             "config": cfg,
-            "status": easytier_engine.easytier_status(),
+            "status": easytier_status(),
             "relays": easytier_engine.probe_relays(refresh=True),
         }
 
@@ -265,6 +228,8 @@ class ServiceCore:
     # ---------------- Peers ----------------
 
     def list_peers(self) -> dict:
+        from request_info import lan_interfaces, tailscale_devices
+
         ts_devs, ts_err = [], ""
         try:
             ts_devs = tailscale_devices()
@@ -278,6 +243,8 @@ class ServiceCore:
         return {"devices": ts_devs, "ts_error": ts_err, "lans": lans}
 
     def set_device_alias(self, peer_id: str, alias: str, unit: str = "") -> dict:
+        from request_info import save_device_alias
+
         pid = str(peer_id or "").strip()
         if not pid and unit:
             mgr = self._find_manager(str(unit).strip())
@@ -302,17 +269,25 @@ class ServiceCore:
         return info
 
     def list_remote_dirs(self, ssh_host: str, prefix: str = "/", ssh_config: str = "", transport: str = "ssh") -> dict:
+        import ssh_scanner
+
         return ssh_scanner.complete_remote_dirs(ssh_host, prefix, ssh_config, transport=transport)
 
     # ---------------- Hosts ----------------
 
     def scan_ssh(self, extra_files=None) -> dict:
+        import ssh_scanner
+
         return ssh_scanner.scan_ssh_configs(extra_files=extra_files or [])
 
     def probe_host(self, ssh_host: str, ssh_config: str = "") -> dict:
+        import ssh_scanner
+
         return ssh_scanner.probe_ssh_host(ssh_host, ssh_config)
 
     def probe_local_host(self, host_id: str = "") -> dict:
+        import ssh_scanner
+
         return ssh_scanner.probe_local_host(host_id)
 
     def import_ssh_entry(self, alias: str, hostname: str, port: int = 22, user: str = "", identity_file: str = "") -> dict:
@@ -320,6 +295,8 @@ class ServiceCore:
         return {"ssh_host": alias, "ssh_config": cfg_ref}
 
     def save_host(self, raw_host: dict) -> dict:
+        from leases import edit_host
+
         normalized = hosts_store.normalize_host(raw_host)
         hid = normalized["id"]
         with self._lock:
@@ -328,6 +305,8 @@ class ServiceCore:
         return {"id": hid, "host": normalized, "state": self.get_state()}
 
     def delete_host(self, hid: str) -> dict:
+        from leases import edit_host
+
         hid = hosts_store.validate_host_id(str(hid or ""))
         with self._lock:
             edit_host(hid, None, self.managers.get(hid))
@@ -340,6 +319,9 @@ class ServiceCore:
         return {"id": hid, "state": self.get_state()}
 
     def refresh_host_gpus(self, hid: str) -> dict:
+        import ssh_scanner
+        from leases import refresh_inventory
+
         cfg = hosts_store.get_host(hid)
         if hosts_store.is_local_host(cfg):
             probed = ssh_scanner.probe_local_host(hid)
@@ -358,6 +340,8 @@ class ServiceCore:
     # ---------------- Leases ----------------
 
     def grant_direct(self, data: dict, *, wait_live: bool = True, timeout: float = 45.0) -> dict:
+        from request_info import check_tailscale_peer, validate_lan_pair
+
         target = str(data.get("target") or "").strip()
         with self._lock:
             if target not in self.managers:
@@ -404,7 +388,7 @@ class ServiceCore:
                 validate_lan_pair(lan_bind, peer_ip)
         elif net_mode == "easytier":
             if et_relay and et_relay != "auto":
-                easytier_engine.validate_relay_url(et_relay)
+                validate_relay_url(et_relay)
         elif net_mode == "lan":
             lan_bind, peer_ip = validate_lan_pair(lan_bind, peer_ip)
         else:
@@ -415,6 +399,7 @@ class ServiceCore:
                 who = resolve_peer_label(peer_node, ts_st, fallback_who=peer_ip)[:32]
 
         # 开通线程在整个租期内保持运行，连接可用时就应答本次请求。
+        from concurrent.futures import Future
         started = Future()
         manager.run_task(
             partial(
@@ -553,24 +538,32 @@ class ServiceCore:
     # ---------------- Borrower ----------------
 
     def borrower_status(self) -> dict:
+        import borrower_tools
         return borrower_tools.borrower_status()
 
     def borrower_peek(self, code: str) -> dict:
+        import borrower_tools
         return borrower_tools.peek_connect_code(code)
 
     def borrower_import(self, code: str, alias: str = "") -> dict:
+        import borrower_tools
         return borrower_tools.import_connect_code(code, alias)
 
     def borrower_remove(self, alias: str) -> dict:
+        import borrower_tools
         return borrower_tools.remove_client_link(alias)
 
     def borrower_test(self, alias: str) -> dict:
+        import borrower_tools
         return borrower_tools.test_client_link(alias)
 
     def borrower_stop_tunnel(self, alias: str) -> dict:
+        import borrower_tools
         return borrower_tools.stop_client_tunnel(alias)
 
     # ---------------- Updates ----------------
 
     def check_update(self) -> dict:
+        import updater
+
         return updater.check_for_update()
