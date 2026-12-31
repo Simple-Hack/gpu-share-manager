@@ -102,7 +102,10 @@ def find_easytier_binaries(*, for_display=False) -> tuple:
             cli = folder / cli_name
             return str(core), (str(cli) if cli.is_file() else ""), tag
     if for_display and os.name == "nt":
-        return _status_binaries(core_name, cli_name, _search_path_state())
+        status = _status_binaries(core_name, cli_name, _search_path_state())
+        if all(not path or os.path.isfile(path) for path in status[:2]):
+            return status
+        _status_binaries.cache_clear()
     return _system_binaries(core_name, cli_name)
 
 

@@ -59,6 +59,14 @@ assert not heavy.intersection(sys.modules), heavy.intersection(sys.modules)
         with self.assertRaisesRegex(RuntimeError, "未授权"):
             cli.daemon_mod.daemon_request("GET", "/api/state", info=dict(info, token="invalid"))
 
+    def test_loopback_keeps_explicit_default_port_for_host_validation(self):
+        with patch("http.client.HTTPConnection") as connection:
+            response = connection.return_value.getresponse.return_value.__enter__.return_value
+            response.status = 200
+            response.read.return_value = b"{}"
+            cli.daemon_mod.daemon_request("GET", "/api/state", info={"port": 80, "token": "test"})
+        self.assertEqual(connection.return_value.request.call_args.args[3]["Host"], "127.0.0.1:80")
+
     def test_status_does_not_probe_individual_tunnels_or_editors(self):
         with patch.object(borrower_tools, "_tailscale_self", return_value=(False, "", "", "")), \
                 patch.object(borrower_tools, "easytier_status", return_value={"ready": True}), \

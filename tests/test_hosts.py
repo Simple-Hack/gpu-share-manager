@@ -84,6 +84,7 @@ class HostTests(LocalCase):
             os.utime(folder, (1_700_000_000, 1_700_000_000))
             self.assertEqual(easytier_config.easytier_status()["source"], "system")
             core.unlink()
+            os.utime(folder, (1_700_000_000, 1_700_000_000))
             self.assertFalse(easytier_config.easytier_status()["ready"])
             (hosts_store.data_dir() / "easytier").mkdir(parents=True)
             (hosts_store.data_dir() / "easytier" / core.name).touch()

@@ -32,7 +32,10 @@ def _request(info, method, path, payload, timeout, limit):
     # Direct loopback only. Never route the local token through a proxy or redirect.
     from http.client import HTTPConnection, HTTPException
 
+    port = int(info["port"])
     headers = {
+        # The daemon validates the exact host:port, even for HTTP's default port.
+        "Host": f"127.0.0.1:{port}",
         "X-GPU-Token": info["token"],
         "X-GPU-Requested": "1",
         "Accept": "application/json",
@@ -41,7 +44,7 @@ def _request(info, method, path, payload, timeout, limit):
     if payload is not None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         headers["Content-Type"] = "application/json; charset=utf-8"
-    conn = HTTPConnection("127.0.0.1", int(info["port"]), timeout=timeout)
+    conn = HTTPConnection("127.0.0.1", port, timeout=timeout)
     try:
         conn.request(method.upper(), path, body, headers)
         with conn.getresponse() as resp:

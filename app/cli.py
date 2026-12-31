@@ -133,9 +133,9 @@ def _lease_rows(state, hosts):
 def cmd_status(args):
     import borrower_tools
 
-    d_info = daemon_mod.probe_daemon(timeout=1.5)
     b_stat = borrower_tools.borrower_status(summary=True)
     hosts = hosts_store.load_hosts()
+    d_info = daemon_mod.probe_daemon(timeout=1.5)
     state = daemon_mod.daemon_request("GET", "/api/state", info=d_info) if d_info else None
     active = [r for r in _lease_rows(state, hosts) if r.get("state") not in CLOSED]
     data = {
