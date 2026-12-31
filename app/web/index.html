@@ -723,7 +723,7 @@ function renderDetail() {
         <div class="muted" style="margin-top:3px">${esc(row.host_label)} · ${esc(row.purpose)} · ${row.transport === 'local' ? '本机直跑' : 'SSH 中转'}</div>
       </div>
       <div style="display:flex;align-items:center;gap:8px">
-        ${!row.archived ? `<button class="btn btn-sm" onclick="promptRenameLease('${esc(row.unit)}', '${esc(row.who)}', '${esc(row.purpose)}')">编辑备注</button>` : ''}
+        ${!row.archived ? `<button class="btn btn-sm" onclick="promptRenameLease('${esc(row.unit)}')">编辑备注</button>` : ''}
         <span class="badge ${badgeCls}" style="font-size:13px;padding:4px 10px">${esc(row.state)}</span>
       </div>
     </div>
@@ -748,7 +748,7 @@ function renderDetail() {
     </div>
     ${cachedCode ? `<div class="code-box">${esc(cachedCode.token)}</div>` : ''}
     <div class="kv-grid">
-      <div class="kv"><div class="kv-k">来源设备与通道${!row.archived && row.can_rename_device ? ` <button class="btn btn-sm" style="margin-left:6px;padding:1px 7px;font-size:11px" onclick="promptRenameDevice('${esc(row.unit)}', '${esc(row.device_alias || row.who || '')}')">${row.device_alias ? '改别名' : '设别名'}</button>` : ''}</div><div class="kv-v">${esc(row.device || '—')} · ${esc(row.peer || '')} (${row.net_mode === 'easytier' ? ('EasyTier' + (row.et_tunnel && row.et_tunnel.label ? ' · ' + row.et_tunnel.label : '')) : (row.net_mode === 'lan' ? '局域网直连' : 'Tailscale')})${row.backup_mode === 'tailscale' ? ` · <span class="badge badge-ok">Tailscale 备用：${esc(row.ts_backup_device || row.ts_backup_peer || '')}${row.ts_same_machine === true ? ' ✓同机' : (row.ts_same_machine === false ? ' ⚠非同机' : '')}</span>` : (row.backup_mode === 'easytier' ? ` · <span class="badge badge-ok">EasyTier 加速${row.et_tunnel && row.et_tunnel.label ? ' (' + esc(row.et_tunnel.label) + ')' : ''}${row.ts_same_machine === true ? ' ✓同机' : ''}</span>` : '')}${row.et_blocked_count ? ` · <span style="color:var(--danger)">已拦截 ${row.et_blocked_count} 次他机接入 (${esc(row.et_last_blocked || '')})</span>` : ''}</div></div>
+      <div class="kv"><div class="kv-k">来源设备与通道${!row.archived && row.can_rename_device ? ` <button class="btn btn-sm" style="margin-left:6px;padding:1px 7px;font-size:11px" onclick="promptRenameDevice('${esc(row.unit)}')">${row.device_alias ? '改别名' : '设别名'}</button>` : ''}</div><div class="kv-v">${esc(row.device || '—')} · ${esc(row.peer || '')} (${row.net_mode === 'easytier' ? ('EasyTier' + (row.et_tunnel && row.et_tunnel.label ? ' · ' + row.et_tunnel.label : '')) : (row.net_mode === 'lan' ? '局域网直连' : 'Tailscale')})${row.backup_mode === 'tailscale' ? ` · <span class="badge badge-ok">Tailscale 备用：${esc(row.ts_backup_device || row.ts_backup_peer || '')}${row.ts_same_machine === true ? ' ✓同机' : (row.ts_same_machine === false ? ' ⚠非同机' : '')}</span>` : (row.backup_mode === 'easytier' ? ` · <span class="badge badge-ok">EasyTier 加速${row.et_tunnel && row.et_tunnel.label ? ' (' + esc(row.et_tunnel.label) + ')' : ''}${row.ts_same_machine === true ? ' ✓同机' : ''}</span>` : '')}${row.et_blocked_count ? ` · <span style="color:var(--danger)">已拦截 ${row.et_blocked_count} 次他机接入 (${esc(row.et_last_blocked || '')})</span>` : ''}</div></div>
       <div class="kv"><div class="kv-k">目录范围</div><div class="kv-v">${esc(extrasTxt)}</div></div>
       <div class="kv"><div class="kv-k">组机隔离目录</div><div class="kv-v">${esc(row.workspace_root)}/${esc(row.unit)}</div></div>
       <div class="kv"><div class="kv-k">最近成功登录</div><div class="kv-v">${row.used ? fmtTime(row.used) : '未见成功登录（首次登录后才建目录）'}</div></div>
@@ -758,19 +758,23 @@ function renderDetail() {
   </div>`;
 }
 
-async function promptRenameLease(unit, curWho, curPurpose) {
-  const who = prompt('修改使用人 / 备注名（1-32 字）：', curWho || '');
+async function promptRenameLease(unit) {
+  const row = S.state.rows.find(r => r.unit === unit);
+  if (!row) return;
+  const who = prompt('修改使用人 / 备注名（1-32 字）：', row.who || '');
   if (who === null) return;
   if (!who.trim()) return toast('使用人名称不能为空', true);
-  const purpose = prompt('修改用途说明（可选，留空保持默认）：', curPurpose || '');
+  const purpose = prompt('修改用途说明（可选，留空保持默认）：', row.purpose || '');
   if (purpose === null) return;
   try {
     const res = await api('POST', '/api/leases/rename', { unit, who: who.trim(), purpose: purpose.trim() });
     S.state = res.state; renderSidebar(); renderDetail(); toast('备注已更新');
   } catch (e) { toast(e.message, true); }
 }
-async function promptRenameDevice(unit, curAlias) {
-  const alias = prompt('修改该 Tailscale 设备的本地别名（留空恢复默认）：', curAlias || '');
+async function promptRenameDevice(unit) {
+  const row = S.state.rows.find(r => r.unit === unit);
+  if (!row) return;
+  const alias = prompt('修改该 Tailscale 设备的本地别名（留空恢复默认）：', row.device_alias || row.who || '');
   if (alias === null) return;
   try {
     const res = await api('POST', '/api/peers/alias', { unit, alias: alias.trim() });
@@ -2172,11 +2176,14 @@ document.getElementById('btnCheckUpdate').onclick = async () => {
 
 async function refreshState() {
   try {
+    const previousState = S.state;
     const next = await api('GET', '/api/state');
+    // 请求期间若用户操作或另一轮刷新已更新列表，丢弃旧快照。
+    if (S.state !== previousState) return;
     const sig = JSON.stringify([next.rows, next.hosts, next.busy, next.settings]);
-    const changed = sig !== S._lastSig;
+    const changed = sig !== S._lastSig || previousState !== S._lastPoll;
     S._lastSig = sig;
-    S.state = next;
+    S._lastPoll = S.state = next;
     if (changed) {
       renderSidebar();
       if (S.tab === 'detail' || S.tab === 'hosts' || S.tab === 'files') renderContent();

@@ -387,6 +387,32 @@ test('仅在 Tailscale 模式按当前设备填入建议备注和角色，保留
   assert.equal(el('gRole').value, '自用');
 });
 
+test('姓名、用途和设备备注含单引号时仍可打开编辑框', async () => {
+  const {ui, state, el} = page();
+  state.selectedUnit = A;
+  Object.assign(state.state.rows[0], {who:"O'Neil", purpose:"Li's job", can_rename_device:true, device_alias:"Li's PC"});
+  ui.renderDetail();
+  const input = [];
+  ui.prompt = (_, value) => { input.push(value); return input.length === 1 ? value : null; };
+  const buttons = el('content').innerHTML.matchAll(/onclick="(promptRename\w+\([^"]+\))"/g);
+  for (const [, action] of buttons) await vm.runInContext(action.replaceAll('&#39;', "'"), ui);
+  assert.deepEqual(input, ["O'Neil", "Li's job", "Li's PC"]);
+});
+
+test('迟到的轮询不会恢复已经撤销的授权或覆盖较新的列表', async () => {
+  const {ui, state} = page();
+  const original = state.state;
+  const updated = {...original, rows:[]};
+  let finish;
+  ui.api = () => new Promise(r => {finish = r;});
+  const pending = ui.refreshState();
+  ui.api = async () => ({state:updated});
+  await ui.doRevoke(A, true);
+  finish(original);
+  await pending;
+  assert.equal(state.state, updated);
+});
+
 test('侧边栏精简为两行卡片且设置弹窗同步自动恢复开关', async () => {
   const { ui, state, el, requests } = page();
   state.state = {
