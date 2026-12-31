@@ -313,7 +313,7 @@ pre.cli { background: var(--surface2); border: 1px solid var(--border); border-r
       <div class="field">
         <label>CPU 核数上限（0 为不限）</label>
         <select id="gCpu">
-          <option value="8" selected>8 核</option><option value="4">4 核</option>
+          <option value="8" selected>8 核</option><option value="4">4 核</option><option value="2">2 核</option>
           <option value="12">12 核</option><option value="16">16 核</option>
           <option value="24">24 核</option><option value="32">32 核</option><option value="0">不额外限制</option>
         </select>
@@ -810,11 +810,16 @@ async function fetchAndCopyCode(unit) {
     await copyText(res.token, `已复制加密连接码 (#${res.short4 || ''})，发给对方一键导入即可`);
   } catch (e) { toast(e.message, true); }
 }
+function parseMinutes(value) {
+  // 先校验整段输入，避免把 0.5 截成表示不过期的 0。
+  const text = String(value).trim();
+  return /^\d+$/.test(text) && Number(text) <= 525600 ? Number(text) : null;
+}
 async function promptExtend(unit, rev) {
   const ans = prompt('输入要延长的分钟数（例如 60；输入 0 改为不过期）：', '60');
   if (ans === null) return;
-  const n = parseInt(ans.trim(), 10);
-  if (isNaN(n) || n < 0 || n > 525600) return toast('请输入 0 至 525600 之间的整数', true);
+  const n = parseMinutes(ans);
+  if (n === null) return toast('请输入 0 至 525600 之间的整数', true);
   try {
     const res = await api('POST', '/api/leases/adjust', { unit, revision: rev, minutes: n, unlimited: n === 0 });
     S.state = res.state; renderSidebar(); renderDetail(); toast('有效期已更新');
@@ -1919,8 +1924,13 @@ async function openGrantModal(reopenUnit = null, preferHostId = null) {
   }
   populateHostGrantOptions(reopenRow);
   document.getElementById('gRole').value = reopenRow ? reopenRow.role : '外借';
+  document.getElementById('gRole').dataset.suggested = '外借';
   document.getElementById('gWho').value = reopenRow ? reopenRow.who : '';
+  document.getElementById('gWho').dataset.suggested = '';
   document.getElementById('gPurpose').value = reopenRow ? reopenRow.purpose : '';
+  document.getElementById('gMem').value = String(reopenRow?.memory ?? 24);
+  document.getElementById('gCpu').value = String(reopenRow?.cpu ?? 8);
+  document.getElementById('gLanPeer').value = '';
   document.getElementById('gMinutes').value = (reopenRow && reopenRow.minutes) ? reopenRow.minutes : 120;
   document.getElementById('gUnlimited').checked = !!(reopenRow && reopenRow.expires == null);
   document.getElementById('gMinutes').disabled = document.getElementById('gUnlimited').checked;
@@ -1935,8 +1945,8 @@ async function openGrantModal(reopenUnit = null, preferHostId = null) {
     document.getElementById('gTsSection').style.display = 'none';
     document.getElementById('gLanSection').style.display = 'none';
   } else {
-    await Promise.all([refreshEasyTierUI(false), refreshPeersUI('')]);
     setGrantNetMode('easytier');
+    await Promise.all([refreshEasyTierUI(false), refreshPeersUI('')]);
   }
 }
 function populateHostGrantOptions(reopenRow = null) {
@@ -1964,6 +1974,7 @@ function setGrantNetMode(mode) {
   document.getElementById('gTsSection').style.display = mode === 'tailscale' ? 'block' : 'none';
   document.getElementById('gLanSection').style.display = mode === 'lan' ? 'block' : 'none';
   if (mode === 'easytier') updateEtHintUI();
+  updatePeerDetail();
 }
 function updateEtHintUI() {
   const locked = document.getElementById('gEtLock').checked;
@@ -2008,11 +2019,15 @@ function updatePeerDetail() {
   const ip = document.getElementById('gPeer').value;
   const dev = ((S.peers && S.peers.devices) || []).find(d => d.ip === ip);
   document.getElementById('gPeerDetail').textContent = dev ? dev.detail_line : '';
-  if (dev && !S.grantSource) {
-    document.getElementById('gRole').value = dev.is_self ? '自用' : '外借';
-    if (!document.getElementById('gWho').value.trim() && dev.suggested_who) {
-      document.getElementById('gWho').value = dev.suggested_who;
-    }
+  if (S.grantSource) return;
+  // 只替换自动填写的值，切换网络或设备时保留手动输入。
+  const peer = S.grantNet === 'tailscale' ? dev : null;
+  const role = document.getElementById('gRole'), who = document.getElementById('gWho');
+  if (role.value === role.dataset.suggested) {
+    role.value = role.dataset.suggested = peer?.is_self ? '自用' : '外借';
+  }
+  if (!who.value.trim() || who.value === who.dataset.suggested) {
+    who.value = who.dataset.suggested = peer?.suggested_who || '';
   }
 }
 
@@ -2056,8 +2071,8 @@ document.getElementById('btnSubmitGrant').onclick = async () => {
   if (!gpus) return toast('请至少选择一张显卡', true);
   const extraIds = [...document.querySelectorAll('#gExtras input:checked')].map(x => x.value);
   const isUnlim = document.getElementById('gUnlimited').checked;
-  const minsVal = isUnlim ? 0 : parseInt(document.getElementById('gMinutes').value, 10);
-  if (!isUnlim && (isNaN(minsVal) || minsVal < 1 || minsVal > 525600)) return toast('有效期必须为 1 至 525600 之间的整数分钟', true);
+  const minsVal = isUnlim ? 0 : parseMinutes(document.getElementById('gMinutes').value);
+  if (!isUnlim && !minsVal) return toast('有效期必须为 1 至 525600 之间的整数分钟', true);
   const payload = {
     target: document.getElementById('gHost').value,
     gpus,
