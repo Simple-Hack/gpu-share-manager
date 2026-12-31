@@ -60,12 +60,13 @@ def _parse_extra_dir_specs(specs: list) -> list:
 
 
 def _start_daemon_bg(port: int = daemon_mod.DEFAULT_PORT) -> dict:
-    import subprocess as sp
-    import platform_compat
-
     existing = daemon_mod.probe_daemon(timeout=2.0)
     if existing:
         return existing
+
+    import subprocess as sp
+    import platform_compat
+
     dd = hosts_store.data_dir()
     dd.mkdir(parents=True, exist_ok=True)
     log_path = dd / "daemon.log"
@@ -80,12 +81,14 @@ def _start_daemon_bg(port: int = daemon_mod.DEFAULT_PORT) -> dict:
             sp.Popen(cmd, stdin=sp.DEVNULL, stdout=logf, stderr=logf, env=env, creationflags=flags, close_fds=True)
         else:
             sp.Popen(cmd, stdin=sp.DEVNULL, stdout=logf, stderr=logf, env=env, start_new_session=True, close_fds=True)
+    # Load the HTTP client while the server starts, before its first health probe.
+    import http.client
     deadline = time.monotonic() + 10.0
     while time.monotonic() < deadline:
         info = daemon_mod.probe_daemon(timeout=1.5)
         if info:
             return info
-        time.sleep(0.2)
+        time.sleep(0.05)
     tail = ""
     try:
         tail = log_path.read_text(encoding="utf-8", errors="replace").strip()[-300:]
@@ -190,7 +193,7 @@ def cmd_daemon(args):
         if not info:
             _out(args, {"stopped": True, "was_running": False}, lambda _: print("后台服务当前未运行。"))
             return
-        daemon_mod.daemon_request("POST", "/api/shutdown", {})
+        daemon_mod.daemon_request("POST", "/api/shutdown", {}, info=info)
         import platform_compat
         sf = daemon_mod.daemon_state_file()
         lk = daemon_mod.daemon_lock_file()
@@ -203,7 +206,7 @@ def cmd_daemon(args):
                     break
                 except OSError:
                     pass
-            time.sleep(0.2)
+            time.sleep(0.05)
         else:
             raise TimeoutError("后台服务尚未确认退出，请稍后重新检查服务和授权状态。")
         _out(args, {"stopped": True, "was_running": True}, lambda _: print("后台服务已停止。"))
@@ -338,8 +341,9 @@ def cmd_remove(args):
 # ---------------- Host Commands ----------------
 
 def _save_probed_host(probed):
-    if daemon_mod.probe_daemon(timeout=1.0):
-        return daemon_mod.daemon_request("POST", "/api/hosts/save", {"host": probed})["host"]
+    info = daemon_mod.probe_daemon(timeout=1.0)
+    if info:
+        return daemon_mod.daemon_request("POST", "/api/hosts/save", {"host": probed}, info=info)["host"]
     from leases import edit_host
     return edit_host(probed["id"], probed)
 
@@ -359,7 +363,8 @@ def cmd_host(args):
         _out(args, hosts, show)
         return
 
-    import ssh_scanner
+    if sub in ("scan", "add-local", "add"):
+        import ssh_scanner
     if sub == "scan":
         res = ssh_scanner.scan_ssh_configs(extra_files=args.extra_file or [])
         def show(d):
@@ -416,9 +421,11 @@ def cmd_host(args):
         return
 
     if sub == "refresh":
-        if daemon_mod.probe_daemon(timeout=1.5):
-            res = daemon_mod.daemon_request("POST", "/api/hosts/refresh-gpus", {"id": args.id})
+        info = daemon_mod.probe_daemon(timeout=1.5)
+        if info:
+            res = daemon_mod.daemon_request("POST", "/api/hosts/refresh-gpus", {"id": args.id}, info=info)
         else:
+            import ssh_scanner
             cfg = hosts_store.get_host(args.id)
             probed = ssh_scanner.probe_local_host(args.id) if hosts_store.is_local_host(cfg) else ssh_scanner.probe_ssh_host(cfg["ssh_host"], cfg.get("ssh_config", ""))
             from leases import refresh_inventory
@@ -428,8 +435,9 @@ def cmd_host(args):
         return
 
     if sub == "remove":
-        if daemon_mod.probe_daemon(timeout=1.5):
-            res = daemon_mod.daemon_request("POST", "/api/hosts/delete", {"id": args.id})
+        info = daemon_mod.probe_daemon(timeout=1.5)
+        if info:
+            res = daemon_mod.daemon_request("POST", "/api/hosts/delete", {"id": args.id}, info=info)
         else:
             from leases import edit_host
             edit_host(args.id, None)
@@ -564,13 +572,13 @@ def cmd_easytier(args):
         ))
         return
     if act == "unbind":
-        _ensure_daemon(args)
-        res = daemon_mod.daemon_request("POST", "/api/leases/et-unbind", {"unit": args.unit})
+        info = _ensure_daemon(args)
+        res = daemon_mod.daemon_request("POST", "/api/leases/et-unbind", {"unit": args.unit}, info=info)
         _out(args, res, lambda d: print(f"已重置授权 {d['unit']} 的单设备绑定，下台连入的电脑将重新锁定。"))
         return
     if act == "lock":
-        _ensure_daemon(args)
-        res = daemon_mod.daemon_request("POST", "/api/leases/et-lock", {"unit": args.unit, "lock_device": not args.unlock})
+        info = _ensure_daemon(args)
+        res = daemon_mod.daemon_request("POST", "/api/leases/et-lock", {"unit": args.unit, "lock_device": not args.unlock}, info=info)
         _out(args, res, lambda d: print(f"已将授权 {d['unit']} 的单设备锁定设为：{'开启' if d['lock_device'] else '关闭'}"))
         return
     if act == "stop-tunnel":
@@ -582,7 +590,7 @@ def cmd_easytier(args):
 def cmd_list(args):
     info = daemon_mod.probe_daemon(timeout=1.5)
     state = daemon_mod.daemon_request("GET", "/api/state", info=info) if info else None
-    rows = _lease_rows(state, hosts_store.load_hosts())
+    rows = _lease_rows(state, hosts_store.load_hosts() if state is None else ())
     if args.active:
         rows = [r for r in rows if r.get("state") not in CLOSED]
     def show(d):
@@ -601,14 +609,14 @@ def cmd_list(args):
 
 
 def cmd_code(args):
-    _ensure_daemon(args)
-    res = daemon_mod.daemon_request("POST", "/api/leases/code", {"unit": args.unit})
+    info = _ensure_daemon(args)
+    res = daemon_mod.daemon_request("POST", "/api/leases/code", {"unit": args.unit}, info=info)
     _out(args, res, lambda d: print(d.get("token", "")))
 
 
 def cmd_extend(args):
-    _ensure_daemon(args)
-    st = daemon_mod.daemon_request("GET", "/api/state")
+    info = _ensure_daemon(args)
+    st = daemon_mod.daemon_request("GET", "/api/state", info=info)
     row = next((r for r in st["rows"] if r["unit"] == args.unit), None)
     if not row:
         raise ValueError("找不到该授权记录：" + args.unit)
@@ -622,8 +630,8 @@ def cmd_extend(args):
 
 
 def cmd_gpus(args):
-    _ensure_daemon(args)
-    st = daemon_mod.daemon_request("GET", "/api/state")
+    info = _ensure_daemon(args)
+    st = daemon_mod.daemon_request("GET", "/api/state", info=info)
     row = next((r for r in st["rows"] if r["unit"] == args.unit), None)
     if not row:
         raise ValueError("找不到该授权记录：" + args.unit)
@@ -659,20 +667,20 @@ def cmd_backup(args):
 
 
 def cmd_revoke(args):
-    _ensure_daemon(args)
-    res = daemon_mod.daemon_request("POST", "/api/leases/revoke", {"unit": args.unit, "delete": bool(args.purge)}, timeout=90.0)
+    info = _ensure_daemon(args)
+    res = daemon_mod.daemon_request("POST", "/api/leases/revoke", {"unit": args.unit, "delete": bool(args.purge)}, timeout=90.0, info=info)
     _out(args, res, lambda d: print(f"已{'撤销并清理' if args.purge else '撤销'}授权：{d['unit']}"))
 
 
 def cmd_purge(args):
-    _ensure_daemon(args)
-    res = daemon_mod.daemon_request("POST", "/api/leases/revoke", {"unit": args.unit, "delete": True}, timeout=120.0)
+    info = _ensure_daemon(args)
+    res = daemon_mod.daemon_request("POST", "/api/leases/revoke", {"unit": args.unit, "delete": True}, timeout=120.0, info=info)
     _out(args, res, lambda d: print(f"已清理远端工作目录并删除记录：{d['unit']}"))
 
 
 def cmd_revoke_all(args):
-    _ensure_daemon(args)
-    res = daemon_mod.daemon_request("POST", "/api/leases/revoke-all", {})
+    info = _ensure_daemon(args)
+    res = daemon_mod.daemon_request("POST", "/api/leases/revoke-all", {}, info=info)
     _out(args, res, lambda d: print(f"已撤销全部生效中授权（共 {len(d.get('revoked', []))} 条）。"))
 
 
@@ -730,16 +738,16 @@ def cmd_monitor(args):
 
 
 def cmd_files(args):
-    _ensure_daemon(args)
+    info = _ensure_daemon(args)
     if args.files_cmd == "list":
-        res = daemon_mod.daemon_request("GET", "/api/files/list")
+        res = daemon_mod.daemon_request("GET", "/api/files/list", info=info)
         _out(args, res, lambda d: [
             print(f"  {r['unit']}  [{r['state']}]  {r['target']}  {r['who']}  {r['purpose']}")
             for r in d.get("rows", [])
         ] or print("暂无授权目录记录。"))
         return
     if args.files_cmd == "scan":
-        res = daemon_mod.daemon_request("POST", "/api/files/scan", {"unit": args.unit}, timeout=120.0)
+        res = daemon_mod.daemon_request("POST", "/api/files/scan", {"unit": args.unit}, timeout=120.0, info=info)
         def show(d):
             sm = d.get("summary") or {}
             print(f"授权 {sm.get('unit')} 目录统计（共 {sm.get('total', 0)} 项）：")
@@ -752,7 +760,7 @@ def cmd_files(args):
         _out(args, res, show)
         return
     if args.files_cmd == "purge":
-        scan_res = daemon_mod.daemon_request("POST", "/api/files/scan", {"unit": args.unit}, timeout=120.0)
+        scan_res = daemon_mod.daemon_request("POST", "/api/files/scan", {"unit": args.unit}, timeout=120.0, info=info)
         sm = scan_res.get("summary") or {}
         if args.disk:
             tok = ((sm.get("disks") or {}).get(args.disk) or {}).get("token", "")

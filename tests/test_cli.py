@@ -42,12 +42,23 @@ assert not heavy.intersection(sys.modules), heavy.intersection(sys.modules)
         subprocess.run([sys.executable, "-IB", "-X", "utf8", "-c", script, str(cli.APP_DIR)],
                        stdout=subprocess.PIPE, check=True, timeout=20)
 
-    def test_online_list_uses_one_authenticated_probe(self):
+    def start_local_server(self):
         server = daemon.LocalDaemonServer()
-        server.httpd = daemon.ThreadingHTTPServer(("127.0.0.1", 0), server._make_handler())
+        with patch("socket.getfqdn", side_effect=AssertionError("unexpected DNS lookup")):
+            server.httpd = daemon._bind_loopback(0, server._make_handler())
         server.port = server.httpd.server_port
         threading.Thread(target=server.httpd.serve_forever, args=(0.05,), daemon=True).start()
         self.addCleanup(server.stop)
+        return server
+
+    def test_busy_daemon_port_falls_back_to_an_os_assigned_loopback_port(self):
+        with patch.object(daemon, "LoopbackHTTPServer", side_effect=[OSError(), "bound"]) as bind:
+            self.assertEqual(daemon._bind_loopback(24088, None), "bound")
+        self.assertEqual([call.args[0] for call in bind.call_args_list],
+                         [("127.0.0.1", 24088), ("127.0.0.1", 0)])
+
+    def test_online_list_uses_one_authenticated_probe(self):
+        server = self.start_local_server()
         info = dict(port=server.port, token=server.token)
         with patch.object(cli.daemon_mod, "read_daemon_info", return_value=info) as read, \
                 redirect_stdout(io.StringIO()) as output:
@@ -58,6 +69,48 @@ assert not heavy.intersection(sys.modules), heavy.intersection(sys.modules)
         self.assertTrue(result["settings"]["auto_resume"])
         with self.assertRaisesRegex(RuntimeError, "未授权"):
             cli.daemon_mod.daemon_request("GET", "/api/state", info=dict(info, token="invalid"))
+
+    def test_conditional_state_checks_auth_and_observes_settings_changes(self):
+        from http.client import HTTPConnection
+
+        server = self.start_local_server()
+        conn = HTTPConnection("127.0.0.1", server.port, timeout=5)
+        self.addCleanup(conn.close)
+
+        def state(headers):
+            conn.request("GET", "/api/state", headers=headers)
+            with conn.getresponse() as resp:
+                return resp.status, resp.getheader("ETag"), resp.read()
+
+        headers = {"X-GPU-Token": server.token}
+        code, tag, body = state(headers)
+        self.assertEqual(code, 200)
+        self.assertTrue(tag)
+        self.assertFalse(json.loads(body)["settings"]["auto_resume"])
+        headers["If-None-Match"] = tag
+        self.assertEqual(state(headers), (304, tag, b""))
+        self.assertEqual(state({"If-None-Match": tag})[0], 401)
+        server.core.update_settings({"auto_resume": True})
+        code, new_tag, body = state(headers)
+        self.assertEqual(code, 200)
+        self.assertNotEqual(tag, new_tag)
+        self.assertTrue(json.loads(body)["settings"]["auto_resume"])
+
+    def test_immediate_operations_reuse_the_confirmed_daemon(self):
+        info = {"port": 24088}
+        commands = [
+            (["host", "remove", "lab"], "/api/hosts/delete"),
+            (["code", "gpu-lease-aaaaaaaaaaaaaaaa"], "/api/leases/code"),
+            (["files", "list"], "/api/files/list"),
+        ]
+        for args, endpoint in commands:
+            with self.subTest(args=args), patch.object(cli.daemon_mod, "probe_daemon", return_value=info) as probe, \
+                    patch.object(cli.daemon_mod, "_request", return_value={}) as request, redirect_stdout(io.StringIO()):
+                cli.main(args + ["--json"])
+                probe.assert_called_once()
+                request.assert_called_once()
+                self.assertIs(request.call_args.args[0], info)
+                self.assertEqual(request.call_args.args[2], endpoint)
 
     def test_loopback_keeps_explicit_default_port_for_host_validation(self):
         with patch("http.client.HTTPConnection") as connection:

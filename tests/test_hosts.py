@@ -133,8 +133,9 @@ class HostTests(LocalCase):
     def test_cli_does_not_write_before_daemon_accepts(self):
         self.add_manager()
         self.record("使用中")
-        def request(method, path, payload):
+        def request(method, path, payload, *, info):
             self.assertEqual(path, "/api/hosts/save")
+            self.assertEqual(info["port"], 24088)
             return self.core.save_host(payload["host"])
         with patch.object(cli.daemon_mod, "probe_daemon", return_value={"port": 24088}), \
                 patch.object(cli.daemon_mod, "daemon_request", side_effect=request), \

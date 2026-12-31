@@ -1,13 +1,13 @@
 """Secure loopback-only HTTP daemon serving both the local Web UI and CLI IPC."""
+import hashlib
 import hmac
-from http import cookies as http_cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
 import secrets
 import signal
-import socket
+from socketserver import TCPServer
 import sys
 import threading
 import time
@@ -21,7 +21,7 @@ from daemon_client import (
     DEFAULT_PORT, daemon_lock_file, daemon_request, daemon_state_file, probe_daemon, read_daemon_info,
 )
 import hosts_store
-from leases import describe
+from lease_state import describe
 import platform_compat
 from service_core import ServiceCore
 from version import APP_VERSION
@@ -30,18 +30,21 @@ WEB_INDEX = APP_DIR / "web" / "index.html"
 MAX_BODY_BYTES = 1024 * 1024
 
 
-def _pick_port(preferred: int) -> int:
-    if preferred:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            try:
-                s.bind(("127.0.0.1", preferred))
-                return preferred
-            except OSError:
-                pass
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+class LoopbackHTTPServer(ThreadingHTTPServer):
+    def server_bind(self):
+        # This service always uses the literal loopback address. Avoid a reverse
+        # DNS lookup during HTTPServer.server_bind, especially on offline hosts.
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+
+def _bind_loopback(port, handler):
+    try:
+        return LoopbackHTTPServer(("127.0.0.1", port), handler)
+    except OSError:
+        if not port:
+            raise
+        return LoopbackHTTPServer(("127.0.0.1", 0), handler)
 
 
 class LocalDaemonServer:
@@ -71,6 +74,7 @@ class LocalDaemonServer:
             return True
         raw_cookie = handler.headers.get("Cookie") or ""
         if raw_cookie:
+            from http import cookies as http_cookies
             jar = http_cookies.SimpleCookie()
             try:
                 jar.load(raw_cookie)
@@ -93,7 +97,8 @@ class LocalDaemonServer:
             def _send_bytes(self, code: int, body: bytes, content_type: str, extra_headers=None):
                 self.send_response(code)
                 self.send_header("Content-Type", content_type)
-                self.send_header("Content-Length", str(len(body)))
+                if code != 304:
+                    self.send_header("Content-Length", str(len(body)))
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("X-Content-Type-Options", "nosniff")
                 self.send_header("X-Frame-Options", "DENY")
@@ -103,9 +108,15 @@ class LocalDaemonServer:
                 self.end_headers()
                 self.wfile.write(body)
 
-            def _send_json(self, code: int, obj: dict):
-                raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
-                self._send_bytes(code, raw, "application/json; charset=utf-8")
+            def _send_json(self, code: int, obj: dict, *, conditional=False):
+                raw = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                headers = []
+                if conditional:
+                    tag = '"' + hashlib.sha256(raw).hexdigest() + '"'
+                    headers.append(("ETag", tag))
+                    if self.headers.get("If-None-Match") == tag:
+                        code, raw = 304, b""
+                self._send_bytes(code, raw, "application/json; charset=utf-8", headers)
 
             def _read_json(self) -> dict:
                 try:
@@ -176,7 +187,7 @@ class LocalDaemonServer:
                             "platform": "windows" if platform_compat.IS_WINDOWS else "linux",
                         })
                     elif route == "/api/state":
-                        self._send_json(200, daemon.core.get_state())
+                        self._send_json(200, daemon.core.get_state(), conditional=True)
                     elif route == "/api/peers":
                         self._send_json(200, daemon.core.list_peers())
                     elif route == "/api/easytier":
@@ -331,9 +342,9 @@ class LocalDaemonServer:
             self._lock_fp = None
             raise RuntimeError("当前数据目录已有 GPU 共享管理器守护进程在运行。") from exc
 
-        self.port = _pick_port(self.preferred_port)
         self.core.start()
-        self.httpd = ThreadingHTTPServer(("127.0.0.1", self.port), self._make_handler())
+        self.httpd = _bind_loopback(self.preferred_port, self._make_handler())
+        self.port = self.httpd.server_port
         self.httpd.daemon_threads = True
         info = {
             "pid": os.getpid(),
