@@ -349,7 +349,8 @@ class Manager:
 
         tmp = self.root / f"history.{secrets.token_hex(4)}.tmp"
         try:
-            tmp.write_text(json.dumps(rows, ensure_ascii=False, indent=2), encoding="utf-8")
+            # This atomic rewrite runs under the manager guard on every state change.
+            tmp.write_text(json.dumps(rows, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
             platform_compat.replace_file(tmp, self.path)
             self.rows = rows
         finally:
