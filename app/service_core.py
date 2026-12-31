@@ -248,7 +248,7 @@ class ServiceCore:
         pid = str(peer_id or "").strip()
         if not pid and unit:
             mgr = self._find_manager(str(unit).strip())
-            r_snap = mgr.snapshot().get(str(unit).strip(), {})
+            r_snap = mgr.snapshot_row(str(unit).strip()) or {}
             pid = str(r_snap.get("peer_id") or r_snap.get("ts_backup_peer_id") or "").strip()
         if not pid:
             raise ValueError("该授权未绑定可设置别名的 Tailscale 设备。")
@@ -455,7 +455,7 @@ class ServiceCore:
 
     def revoke(self, unit: str, delete: bool = False, *, wait: bool = True) -> dict:
         mgr = self._find_manager(unit)
-        snap = mgr.snapshot().get(unit)
+        snap = mgr.snapshot_row(unit)
         if not snap:
             raise ValueError("找不到该授权记录。")
         if delete and snap["state"] in CLOSED:

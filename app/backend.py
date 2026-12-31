@@ -230,7 +230,7 @@ def main():
                     if not pid and data.get("unit"):
                         unit_key = str(data.get("unit") or "").strip()
                         mgr = find(unit_key)
-                        r_snap = mgr.snapshot().get(unit_key, {})
+                        r_snap = mgr.snapshot_row(unit_key) or {}
                         pid = str(r_snap.get("peer_id") or r_snap.get("ts_backup_peer_id") or "").strip()
                     if not pid:
                         raise ValueError("该授权未绑定可设置别名的 Tailscale 设备。")
@@ -559,7 +559,7 @@ def main():
                 elif op in ("revoke", "delete"):
                     unit = data["unit"]
                     manager = find(unit)
-                    if op == "delete" and manager.snapshot()[unit]["state"] in CLOSED:
+                    if op == "delete" and manager.snapshot_row(unit, required=True)["state"] in CLOSED:
                         manager.delete_record(unit)
                     else:
                         manager.revoke(unit, op == "delete")

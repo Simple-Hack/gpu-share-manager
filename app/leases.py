@@ -431,6 +431,12 @@ class Manager:
         with self.guard:
             return unit in self.rows
 
+    def snapshot_row(self, unit, *, required=False):
+        """Copy one row under the same lock used for full snapshots."""
+        with self.guard:
+            row = self.rows[unit] if required else self.rows.get(unit)
+            return dict(row) if row is not None else None
+
     def snapshot(self):
         with self.guard:
             return {u: dict(r) for u, r in self.rows.items()}
@@ -534,7 +540,7 @@ class Manager:
 
     def _rebuild_dual_code(self, unit, et_room, ts_bind, ts_port):
         """Re-encode the live lease's existing keypair/cert into a dual-channel GPU-KEY-V1 token."""
-        row = self.snapshot().get(validate_unit(unit))
+        row = self.snapshot_row(validate_unit(unit))
         if not row:
             raise ValueError("找不到该授权记录。")
         cur_code = self.get_connect_code(unit)
@@ -611,7 +617,7 @@ class Manager:
     def get_connect_code(self, unit):
         from client_profile import windows_protect
 
-        row = self.snapshot().get(validate_unit(unit))
+        row = self.snapshot_row(validate_unit(unit))
         if not row:
             raise ValueError("找不到该授权记录。")
         sealed = row.get("sealed_code")
@@ -739,7 +745,7 @@ class Manager:
         return self.run_task(self.purge_and_delete, unit)
 
     def purge_and_delete(self, unit):
-        row = self.snapshot().get(unit)
+        row = self.snapshot_row(unit)
         if not row or row["state"] not in CLOSED:
             raise RuntimeError("记录状态已变化，请重新选择。")
         extra_dirs = hosts_store.resolve_row_extra_dirs(row, self.config)
@@ -1298,7 +1304,7 @@ class Manager:
             if unit is not None:
                 with self.guard:
                     self.sessions.pop(unit, None)
-                row = self.snapshot().get(unit)
+                row = self.snapshot_row(unit)
                 if row:
                     if self.preserve_on_stop and not session.stop.is_set():
                         if row.get("state") not in CLOSED:
@@ -1348,10 +1354,10 @@ class Manager:
                         session.stop.set()
                         return
                     info["keep_at"] = sent
-                    if self.snapshot()[unit].get("keep_error"):
+                    if self.snapshot_row(unit, required=True).get("keep_error"):
                         self.update(unit, keep_error=False)
                 except Exception:
-                    if rev == info["revision"] and not self.snapshot()[unit].get("keep_error"):
+                    if rev == info["revision"] and not self.snapshot_row(unit, required=True).get("keep_error"):
                         self.update(unit, keep_error=True)
                     await asyncio.sleep(20)
 

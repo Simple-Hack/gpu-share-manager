@@ -18,6 +18,7 @@ def emit(kind, **kw):
     print(json.dumps(dict(kind=kind, **kw), ensure_ascii=True), flush=True)
 
 
+@hosts_store.snapshot_directory()
 def history():
     rows = {}
     hosts = hosts_store.load_hosts()
@@ -25,6 +26,7 @@ def history():
         file = data_root(target) / "history.json"
         if not file.exists():
             continue
+        origin = hosts_store.workspace_origin(cfg)
         for unit, row in json.loads(file.read_text(encoding="utf-8")).items():
             validate_unit(unit)
             row_target = row.get("target") or target
@@ -34,7 +36,7 @@ def history():
             rows[unit] = dict(
                 unit=unit, target=target, who=row["who"], purpose=row["purpose"],
                 state=row["state"], start=row["created"], extra_dirs=extra_dirs,
-                workspace_origin=row.get("workspace_origin") or hosts_store.workspace_origin(cfg),
+                workspace_origin=row.get("workspace_origin") or origin.copy(),
             )
     return rows
 

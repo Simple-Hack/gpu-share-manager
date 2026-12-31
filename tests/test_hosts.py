@@ -112,6 +112,12 @@ class HostTests(LocalCase):
         self.record()
         with patch.object(self.mgr, "snapshot", side_effect=AssertionError("full history copy")):
             self.assertIs(self.core._find_manager(UNIT), self.mgr)
+            detached = self.mgr.snapshot_row(UNIT)
+            detached["state"] = "使用中"
+            self.assertEqual(self.mgr.snapshot_row(UNIT, required=True)["state"], "已停止")
+            self.assertIsNone(self.mgr.snapshot_row("gpu-lease-bbbbbbbbbbbbbbbb"))
+            with self.assertRaises(KeyError):
+                self.mgr.snapshot_row("gpu-lease-bbbbbbbbbbbbbbbb", required=True)
             with self.assertRaises(ValueError):
                 self.core._find_manager("gpu-lease-bbbbbbbbbbbbbbbb")
 
