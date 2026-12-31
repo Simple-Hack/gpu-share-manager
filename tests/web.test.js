@@ -39,6 +39,7 @@ function page() {
   };
   ui.api = async (method, url, body) => {
     requests.push({ url, ...body });
+    if (url === '/api/hosts/save') return {state: state.state, id: body.host.id};
     return url.endsWith('/scan') ? scan(body.unit) : {};
   };
   ui.renderFiles();
@@ -263,6 +264,55 @@ test('主机卡池使用实际探测到的设备编号', () => {
   assert.doesNotMatch(pool, /value="0"/);
   assert.doesNotMatch(pool, /value="1" checked/);
   assert.match(pool, /value="3" checked/);
+});
+
+test('编辑附加目录显示名时保留原 ID，重新开通仍能选中该目录', async () => {
+  const { ui, el, state, requests } = page();
+  const row = { dataset: {}, style: {}, querySelector: el };
+  ui.document.createElement = () => row;
+  el('hExtraList').appendChild = () => {};
+  el('.ed-path').dataset.dirBound = '1';
+  ui.addExtraDirRow({ id: 'disk7', name: '旧名称', path: '/data' });
+  el('.ed-name').value = '实验数据';
+  el('.ed-path').value = '/data';
+  ui.document.querySelectorAll = sel => sel === '#hExtraList > div' ? [row] : [];
+  await el('btnSaveHost').onclick();
+  const extras = requests[0].host.extra_dirs;
+  assert.equal(extras[0].id, 'disk7');
+  assert.equal(extras[0].name, '实验数据');
+  state.state = {hosts: [{id: 'lab', enabled_gpus: [0], extra_dirs: extras}]};
+  el('gHost').value = 'lab';
+  ui.populateHostGrantOptions({extra_dirs: [{id: 'disk7'}]});
+  assert.match(el('gExtras').innerHTML, /value="disk7" checked/);
+});
+
+test('手动调整显卡数量不会重新勾选保留卡或自动扩大受限卡池', () => {
+  const { ui, el } = page();
+  const inputs = [{value: '0', checked: false}, {value: '1', checked: true}];
+  ui.document.querySelectorAll = sel => sel.endsWith(':checked') ? inputs.filter(i => i.checked) : inputs;
+  const change = value => {
+    el('hGpuCount').onchange({target: {value}});
+    return el('hEnabledGpus').innerHTML;
+  };
+  const expanded = change('3');
+  assert.match(expanded, /value="1" checked/);
+  assert.doesNotMatch(expanded, /value="[02]" checked/);
+  assert.doesNotMatch(change('1'), /checked/);
+  inputs[0].checked = true;
+  assert.match(change('3'), /value="2" checked/);
+});
+
+test('未接管的主机不显示为空闲，新建授权只选择可用主机', async () => {
+  const { ui, state, el } = page();
+  state.state.hosts = ['one', 'two'].map(id => ({id, enabled_gpus:[0], available:id === 'two'}));
+  ui.renderHosts();
+  assert.match(el('content').innerHTML, /未接管/);
+  await ui.openGrantModal();
+  assert.equal(el('gHost').value, 'two');
+  assert.doesNotMatch(el('gHost').innerHTML, /value="one"/);
+  state.state.rows[0].target = 'one';
+  await ui.openGrantModal(A);
+  assert.match(el('toast').textContent, /不可用|未接管/);
 });
 
 test('侧边栏精简为两行卡片且设置弹窗同步自动恢复开关', async () => {
