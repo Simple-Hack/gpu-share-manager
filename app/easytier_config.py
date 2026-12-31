@@ -1,4 +1,5 @@
 """EasyTier status and preferences, independent of the tunnel and downloader."""
+from functools import lru_cache
 import ipaddress
 import json
 import os
@@ -59,7 +60,36 @@ def _binary_names():
     return "easytier-core", "easytier-cli"
 
 
-def find_easytier_binaries() -> tuple:
+def _system_binaries(core_name, cli_name):
+    def find(name, base):
+        return shutil.which(name) or (shutil.which(base) if name != base else "")
+
+    core = find(core_name, "easytier-core")
+    if core:
+        return core, find(cli_name, "easytier-cli") or "", "system"
+    return "", "", ""
+
+
+def _search_path_state():
+    # Windows which() checks every PATHEXT suffix for every PATH directory.
+    # A single directory stat detects installs/removals between UI polls.
+    path = os.get_exec_path()
+    stamps = []
+    for folder in dict.fromkeys([".", *path]):
+        try:
+            stamps.append(os.stat(folder.strip('"')).st_mtime_ns)
+        except OSError:
+            stamps.append(None)
+    return (os.getcwd(), tuple(path), os.environ.get("PATHEXT"),
+            os.environ.get("NoDefaultCurrentDirectoryInExePath"), tuple(stamps))
+
+
+@lru_cache(maxsize=1)
+def _status_binaries(core_name, cli_name, path_state):
+    return _system_binaries(core_name, cli_name)
+
+
+def find_easytier_binaries(*, for_display=False) -> tuple:
     """Return (core_path, cli_path, source_tag) or ('', '', '') if not installed."""
     core_name, cli_name = _binary_names()
     candidates = [
@@ -71,15 +101,13 @@ def find_easytier_binaries() -> tuple:
         if core.is_file():
             cli = folder / cli_name
             return str(core), (str(cli) if cli.is_file() else ""), tag
-    sys_core = shutil.which(core_name) or shutil.which("easytier-core")
-    if sys_core:
-        sys_cli = shutil.which(cli_name) or shutil.which("easytier-cli") or ""
-        return sys_core, sys_cli, "system"
-    return "", "", ""
+    if for_display and os.name == "nt":
+        return _status_binaries(core_name, cli_name, _search_path_state())
+    return _system_binaries(core_name, cli_name)
 
 
 def easytier_status() -> dict:
-    core, cli, src = find_easytier_binaries()
+    core, cli, src = find_easytier_binaries(for_display=True)
     cfg = load_config()
     pkey = current_platform_key()
     return {

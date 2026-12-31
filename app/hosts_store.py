@@ -1,10 +1,13 @@
 """Portable host registry and local data directory paths (self-contained under <app_root>/data)."""
+from contextlib import contextmanager
+from contextvars import ContextVar
 import json
 import os
 from pathlib import Path
 import re
 
 APP_DIR = Path(__file__).resolve().parent.parent
+_snapshot_dir = ContextVar("snapshot_dir", default=None)
 HOST_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
 EXTRA_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,23}$")
 SSH_HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -40,8 +43,21 @@ SSH_OPTS = [
 
 
 def data_dir() -> Path:
+    root = _snapshot_dir.get()
+    if root is not None:
+        return root
     override = os.environ.get("GPU_MANAGER_DATA_DIR", "").strip()
     return Path(override).resolve() if override else (APP_DIR / "data")
+
+
+@contextmanager
+def snapshot_directory():
+    """Resolve the data root once per state response, without caching across requests."""
+    token = _snapshot_dir.set(data_dir())
+    try:
+        yield
+    finally:
+        _snapshot_dir.reset(token)
 
 
 def tmp_dir() -> Path:
@@ -347,9 +363,11 @@ def resolve_row_extra_dirs(row: dict, host_cfg: dict) -> list:
     """Resolve the exact list of extra directories attached to a history row (with legacy share compatibility)."""
     if not isinstance(row, dict):
         return []
+    raw = row.get("extra_dirs")
+    if not raw and (isinstance(raw, list) or not row.get("share")):
+        return []
     host_extras = list(host_cfg.get("extra_dirs") or []) if isinstance(host_cfg, dict) else []
     by_id = {str(e["id"]): dict(e) for e in host_extras if isinstance(e, dict) and e.get("id")}
-    raw = row.get("extra_dirs")
     if isinstance(raw, list):
         resolved = []
         seen = set()

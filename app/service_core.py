@@ -11,12 +11,12 @@ import borrower_tools
 import easytier_engine
 import file_console
 import hosts_store
-from leases import CLOSED, Manager, data_root, describe, edit_host, public_row, refresh_inventory, validate_unit
+from lease_state import CLOSED, describe, state_lists
+from leases import Manager, data_root, edit_host, refresh_inventory, validate_unit
 import monitor_console
 import platform_compat
 from request_info import (
     check_tailscale_peer,
-    is_generic_peer_host,
     lan_interfaces,
     load_device_aliases,
     save_device_alias,
@@ -155,87 +155,23 @@ class ServiceCore:
             raise ValueError("找不到唯一的授权记录，请刷新后重试。")
         return matches[0]
 
+    @hosts_store.snapshot_directory()
     def get_state(self) -> dict:
         try:
             hosts = hosts_store.load_hosts()
         except Exception as exc:
             hosts = {}
             self._record_error("读取主机配置失败：" + describe(exc))
-        aliases = load_device_aliases()
-        rows = []
         with self._lock:
-            mgr_items = list(self.managers.items())
+            managers = self.managers.copy()
             errs = list(self.recent_errors[-10:])
-        for target, manager in mgr_items:
-            cfg = hosts.get(target, manager.config)
-            et_live_units = []
-            with manager.guard:
-                snap_items = [(u, dict(r), bool(manager.sessions.get(u) and manager.sessions[u].changing)) for u, r in manager.rows.items()]
-            for unit, row, is_changing in snap_items:
-                if (row.get("net_mode") == "easytier" or row.get("backup_mode") == "easytier") and row.get("state") == "使用中":
-                    et_live_units.append(unit)
-            et_stats_map = {u: manager.get_et_live_stats(u) for u in et_live_units}
-            for unit, row, is_changing in snap_items:
-                public = public_row(row)
-                workspace = row.get("workspace_origin") or cfg
-                pid = str(row.get("peer_id") or "")
-                bpid = str(row.get("ts_backup_peer_id") or "")
-                alias_pid = pid or bpid
-                alias = aliases.get(alias_pid, "").strip()
-                if pid and aliases.get(pid, "").strip():
-                    pa = aliases[pid].strip()
-                    base_dev = str(row.get("device_base") or "").strip()
-                    cur_dev = base_dev or str(public.get("device") or "")
-                    if is_generic_peer_host(cur_dev) or pa.lower() == cur_dev.lower():
-                        public["device"] = pa
-                    elif base_dev or pa.lower() not in cur_dev.lower():
-                        public["device"] = f"{pa} ({cur_dev})"
-                if bpid and aliases.get(bpid, "").strip():
-                    ba = aliases[bpid].strip()
-                    base_bdev = str(row.get("ts_backup_device_base") or "").strip()
-                    cur_bdev = base_bdev or str(public.get("ts_backup_device") or "")
-                    if is_generic_peer_host(cur_bdev) or ba.lower() == cur_bdev.lower():
-                        public["ts_backup_device"] = ba
-                    elif base_bdev or ba.lower() not in cur_bdev.lower():
-                        public["ts_backup_device"] = f"{ba} ({cur_bdev})"
-                public["can_rename_device"] = bool(alias_pid)
-                public["device_alias"] = alias
-                row_extras = hosts_store.resolve_row_extra_dirs(row, cfg)
-                for ed in row_extras:
-                    if "mount" not in ed:
-                        ed["mount"] = hosts_store.extra_dir_sandbox_mount(
-                            ed, cfg.get("home", ""), cfg.get("readonly_binds")
-                        )
-                public.update(
-                    unit=unit,
-                    target=target,
-                    host_label=cfg.get("label", target),
-                    host_home=workspace["home"],
-                    workspace_root=workspace["workspace_root"],
-                    extra_dirs=row_extras,
-                    host_port=cfg.get("port", 24090),
-                    gpu_model=cfg.get("gpu_model", ""),
-                    transport=cfg.get("transport", "ssh"),
-                    changing=is_changing,
-                    et_tunnel=et_stats_map.get(unit),
-                )
-                rows.append(public)
-        rows.sort(key=lambda r: r["created"], reverse=True)
-        host_list = []
-        with self._lock:
-            for hid, cfg in hosts.items():
-                item = dict(cfg)
-                m = self.managers.get(hid)
-                item["available"] = hid in self.managers
-                item["active_count"] = sum(1 for r in m.snapshot().values() if r["state"] not in CLOSED) if m else 0
-                host_list.append(item)
-            avail = list(self.managers)
-            busy = any(m.pending for m in self.managers.values())
+        aliases = load_device_aliases() if managers else {}
+        rows, host_list = state_lists(hosts, managers, aliases, include_transport=True)
         return {
             "rows": rows,
             "hosts": host_list,
-            "available": avail,
-            "busy": busy,
+            "available": list(managers),
+            "busy": any(m.pending for m in managers.values()),
             "data_dir": str(hosts_store.data_dir()),
             "app_version": APP_VERSION,
             "github_repo": GITHUB_REPO,

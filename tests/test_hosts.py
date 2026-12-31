@@ -1,12 +1,15 @@
 from contextlib import redirect_stdout
 import io
 import json
+import os
 from unittest.mock import patch
 
 from support import LocalCase
 import cli
+import easytier_config
 import file_console
 import hosts_store
+import lease_state
 import leases
 import platform_compat
 import ssh_scanner
@@ -36,6 +39,60 @@ class HostTests(LocalCase):
             self.record()
         self.assertEqual(len(attempts), 2)
         self.assertIn(UNIT, json.loads(self.mgr.path.read_text(encoding="utf-8")))
+
+    def test_shared_state_uses_one_snapshot_and_keeps_private_fields_off_both_lists(self):
+        self.add_manager()
+        self.record("使用中")
+        self.mgr.update(UNIT, net_mode="easytier", peer_id="p", device="device-of-shared-to-user",
+                        ts_backup_peer_id="backup", ts_backup_device="other", sealed_code="private",
+                        workspace_origin=dict(home="/old", workspace_root="/old/work"))
+        aliases = {"p": "甲", "backup": "乙"}
+        hosts = hosts_store.load_hosts()
+        hosts["other"] = dict(self.host, id="other")
+        with patch.object(self.mgr, "snapshot", side_effect=AssertionError("duplicate snapshot")), \
+                patch.object(self.mgr, "get_et_live_stats", return_value={"label": "up"}) as stats:
+            for web in (True, False):
+                rows, items = lease_state.state_lists(hosts, self.core.managers, aliases, include_transport=web)
+                self.assertEqual([(h["available"], h["active_count"]) for h in items], [(True, 1), (False, 0)])
+                row, = rows
+                self.assertTrue(set(row).isdisjoint(lease_state._PRIVATE_FIELDS))
+                self.assertEqual((row["device"], row["ts_backup_device"]), ("甲", "乙 (other)"))
+                self.assertEqual(row["workspace_root"], "/old/work")
+                self.assertEqual(row["et_tunnel"], {"label": "up"})
+                self.assertEqual("transport" in row, web)
+            self.assertEqual(stats.call_count, 2)
+        self.assertEqual(self.mgr.rows[UNIT]["sealed_code"], "private")
+        self.assertEqual(self.mgr.rows[UNIT]["peer_id"], "p")
+        self.mgr.update(UNIT, state="已停止")
+        self.assertEqual(self.core.get_state()["hosts"][0]["active_count"], 0)
+
+    def test_status_path_cache_tracks_install_and_never_controls_launch(self):
+        folder = self.root / "bin"
+        folder.mkdir()
+        with patch.dict(os.environ, PATH=str(folder)), \
+                patch.object(hosts_store, "APP_DIR", self.root), \
+                patch.object(easytier_config, "_system_binaries", wraps=easytier_config._system_binaries) as lookup:
+            self.assertFalse(easytier_config.easytier_status()["ready"])
+            self.assertFalse(easytier_config.easytier_status()["ready"])
+            if os.name == "nt":
+                self.assertEqual(lookup.call_count, 1)
+            calls = lookup.call_count
+            easytier_config.find_easytier_binaries()
+            self.assertEqual(lookup.call_count, calls + 1)
+            core = folder / easytier_config._binary_names()[0]
+            core.touch(mode=0o755)
+            os.utime(folder, (1_700_000_000, 1_700_000_000))
+            self.assertEqual(easytier_config.easytier_status()["source"], "system")
+            core.unlink()
+            self.assertFalse(easytier_config.easytier_status()["ready"])
+            (hosts_store.data_dir() / "easytier").mkdir(parents=True)
+            (hosts_store.data_dir() / "easytier" / core.name).touch()
+            self.assertEqual(easytier_config.easytier_status()["source"], "data")
+
+    def test_snapshot_directory_is_scoped_to_each_request(self):
+        with patch.dict(os.environ, GPU_MANAGER_DATA_DIR=str(self.root / "new")):
+            self.assertEqual(self.core.get_state()["data_dir"], str(self.root / "new"))
+        self.assertEqual(self.core.get_state()["data_dir"], str(self.root / "data"))
 
     def test_persistent_write_failure_keeps_last_good_state(self):
         self.add_manager()
