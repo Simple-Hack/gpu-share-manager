@@ -8,28 +8,17 @@ import io
 import json
 import os
 from pathlib import Path
-import shutil
-import subprocess as sp
 import sys
 import time
-import webbrowser
 
 APP_DIR = Path(__file__).resolve().parent
 if str(APP_DIR) not in sys.path:
     sys.path.insert(0, str(APP_DIR))
 
-import borrower_tools
-import daemon as daemon_mod
-import easytier_engine
+import daemon_client as daemon_mod
 import hosts_store
-from leases import CLOSED, describe, edit_host, public_row, refresh_inventory
-import monitor_console
-import platform_compat
-import relay_check
-import request_info
-import ssh_scanner
-import updater
-from version import APP_NAME, APP_VERSION, GITHUB_REPO
+from lease_state import CLOSED, describe, public_row
+from version import APP_NAME, APP_VERSION, DEFAULT_DOWNLOAD_THREADS, GITHUB_REPO
 
 
 def _out(args, data, human_fn):
@@ -71,6 +60,9 @@ def _parse_extra_dir_specs(specs: list) -> list:
 
 
 def _start_daemon_bg(port: int = daemon_mod.DEFAULT_PORT) -> dict:
+    import subprocess as sp
+    import platform_compat
+
     existing = daemon_mod.probe_daemon(timeout=2.0)
     if existing:
         return existing
@@ -117,7 +109,7 @@ def cmd_version(args):
     data = {
         "name": APP_NAME,
         "version": APP_VERSION,
-        "platform": "windows" if platform_compat.IS_WINDOWS else "linux",
+        "platform": "windows" if os.name == "nt" else "linux",
         "repo": GITHUB_REPO,
         "data_dir": str(hosts_store.data_dir()),
     }
@@ -139,14 +131,16 @@ def _lease_rows(state, hosts):
 
 
 def cmd_status(args):
+    import borrower_tools
+
     d_info = daemon_mod.probe_daemon(timeout=1.5)
-    b_stat = borrower_tools.borrower_status()
+    b_stat = borrower_tools.borrower_status(summary=True)
     hosts = hosts_store.load_hosts()
-    state = daemon_mod.daemon_request("GET", "/api/state") if d_info else None
+    state = daemon_mod.daemon_request("GET", "/api/state", info=d_info) if d_info else None
     active = [r for r in _lease_rows(state, hosts) if r.get("state") not in CLOSED]
     data = {
         "version": APP_VERSION,
-        "platform": "windows" if platform_compat.IS_WINDOWS else "linux",
+        "platform": "windows" if os.name == "nt" else "linux",
         "data_dir": str(hosts_store.data_dir()),
         "daemon_running": bool(d_info),
         "daemon_port": d_info["port"] if d_info else None,
@@ -155,7 +149,7 @@ def cmd_status(args):
         "active_leases": len(active),
         "tailscale_ok": b_stat["tailscale_ok"],
         "tailscale_ip": b_stat["tailscale_ip"],
-        "easytier": b_stat.get("easytier") or easytier_engine.easytier_status(),
+        "easytier": b_stat["easytier"],
         "imported_links": len(b_stat["links"]),
     }
 
@@ -179,7 +173,8 @@ def cmd_status(args):
 def cmd_daemon(args):
     act = args.action
     if act == "run":
-        srv = daemon_mod.LocalDaemonServer(port=args.port)
+        from daemon import LocalDaemonServer
+        srv = LocalDaemonServer(port=args.port)
         srv.serve_forever()
         return
     if act == "start":
@@ -196,6 +191,7 @@ def cmd_daemon(args):
             _out(args, {"stopped": True, "was_running": False}, lambda _: print("后台服务当前未运行。"))
             return
         daemon_mod.daemon_request("POST", "/api/shutdown", {})
+        import platform_compat
         sf = daemon_mod.daemon_state_file()
         lk = daemon_mod.daemon_lock_file()
         deadline = time.monotonic() + 25.0
@@ -225,6 +221,10 @@ def cmd_daemon(args):
 
 
 def _open_web_app(url: str, app_mode: bool = False):
+    import shutil
+    import subprocess as sp
+    import webbrowser
+
     if app_mode:
         for browser in ("google-chrome", "chromium", "chromium-browser", "microsoft-edge", "brave-browser"):
             b = shutil.which(browser)
@@ -242,7 +242,7 @@ def cmd_web(args):
     url = f"http://127.0.0.1:{info['port']}/?token={info['token']}"
     opened = False
     if not args.no_browser:
-        has_display = platform_compat.IS_WINDOWS or bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+        has_display = os.name == "nt" or bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
         if has_display:
             opened = _open_web_app(url, app_mode=bool(args.app))
     data = {"url": url, "port": info["port"], "pid": info["pid"], "opened": opened}
@@ -258,6 +258,8 @@ def cmd_web(args):
 # ---------------- Borrower Commands ----------------
 
 def cmd_import(args):
+    import borrower_tools
+
     raw = ""
     if args.code:
         raw = args.code
@@ -291,6 +293,8 @@ def cmd_import(args):
 
 
 def cmd_links(args):
+    import borrower_tools
+
     st = borrower_tools.borrower_status()
     def show(d):
         links = d["links"]
@@ -312,6 +316,8 @@ def cmd_links(args):
 
 
 def cmd_test(args):
+    import borrower_tools
+
     res = borrower_tools.test_client_link(args.alias)
     def show(d):
         print(f"连接 {d['alias']} 测试通过：")
@@ -323,6 +329,8 @@ def cmd_test(args):
 
 
 def cmd_remove(args):
+    import borrower_tools
+
     res = borrower_tools.remove_client_link(args.alias)
     _out(args, res, lambda d: print(f"已移除 GPU 连接：{d['alias']}"))
 
@@ -332,6 +340,7 @@ def cmd_remove(args):
 def _save_probed_host(probed):
     if daemon_mod.probe_daemon(timeout=1.0):
         return daemon_mod.daemon_request("POST", "/api/hosts/save", {"host": probed})["host"]
+    from leases import edit_host
     return edit_host(probed["id"], probed)
 
 
@@ -350,6 +359,7 @@ def cmd_host(args):
         _out(args, hosts, show)
         return
 
+    import ssh_scanner
     if sub == "scan":
         res = ssh_scanner.scan_ssh_configs(extra_files=args.extra_file or [])
         def show(d):
@@ -411,6 +421,7 @@ def cmd_host(args):
         else:
             cfg = hosts_store.get_host(args.id)
             probed = ssh_scanner.probe_local_host(args.id) if hosts_store.is_local_host(cfg) else ssh_scanner.probe_ssh_host(cfg["ssh_host"], cfg.get("ssh_config", ""))
+            from leases import refresh_inventory
             refresh_inventory(cfg, probed)
             res = {"id": args.id, "gpu_count": probed["gpu_count"], "gpu_model": probed["gpu_model"], "warnings": probed.get("warnings") or []}
         _out(args, res, lambda d: print(f"已刷新主机 {d['id']}：{d['gpu_count']} 张 {d.get('gpu_model') or 'GPU'}"))
@@ -420,6 +431,7 @@ def cmd_host(args):
         if daemon_mod.probe_daemon(timeout=1.5):
             res = daemon_mod.daemon_request("POST", "/api/hosts/delete", {"id": args.id})
         else:
+            from leases import edit_host
             edit_host(args.id, None)
             res = {"id": args.id}
         _out(args, res, lambda d: print(f"已移除主机：{d['id']}"))
@@ -428,6 +440,8 @@ def cmd_host(args):
 # ---------------- Peers & Leases ----------------
 
 def cmd_peers(args):
+    import request_info
+
     ts_devs, ts_err = [], ""
     try:
         ts_devs = request_info.tailscale_devices()
@@ -451,6 +465,8 @@ def cmd_peers(args):
 
 
 def cmd_peer_alias(args):
+    import request_info
+
     target = args.peer.strip()
     peer_id = target
     try:
@@ -519,7 +535,8 @@ def cmd_grant(args):
 def cmd_easytier(args):
     act = args.et_cmd
     if act == "status":
-        st = easytier_engine.easytier_status()
+        from easytier_config import easytier_status
+        st = easytier_status()
         def show(d):
             print(f"EasyTier 组件: {'已就绪 (' + d['source'] + ')' if d['ready'] else '未安装（首次使用时自动下载）'}  v{d['version']}")
             if d["core_path"]:
@@ -529,6 +546,7 @@ def cmd_easytier(args):
         _out(args, st, show)
         return
     if act == "relays":
+        import easytier_engine
         items = easytier_engine.probe_relays(refresh=bool(args.refresh))
         def show(d):
             print(f"EasyTier 公益 / 自定义中转节点（共 {len(d)} 个）：")
@@ -538,8 +556,9 @@ def cmd_easytier(args):
         _out(args, items, show)
         return
     if act == "set-relay":
+        from easytier_config import save_config
         url = "" if args.clear else args.url
-        cfg = easytier_engine.save_config(custom_relay=url, preferred_relay=(url or "auto"))
+        cfg = save_config(custom_relay=url, preferred_relay=(url or "auto"))
         _out(args, cfg, lambda d: print(
             "已清除自定义中转，恢复自动测速选国内公益节点。" if not d["custom_relay"] else f"已保存自定义 EasyTier 中转节点：{d['custom_relay']}"
         ))
@@ -555,13 +574,14 @@ def cmd_easytier(args):
         _out(args, res, lambda d: print(f"已将授权 {d['unit']} 的单设备锁定设为：{'开启' if d['lock_device'] else '关闭'}"))
         return
     if act == "stop-tunnel":
+        import borrower_tools
         res = borrower_tools.stop_client_tunnel(args.alias)
         _out(args, res, lambda d: print(f"已停止 {d['alias']} 的 EasyTier 客户端隧道。" if d["stopped"] else f"{d['alias']} 当前无运行中的隧道。"))
 
 
 def cmd_list(args):
     info = daemon_mod.probe_daemon(timeout=1.5)
-    state = daemon_mod.daemon_request("GET", "/api/state") if info else None
+    state = daemon_mod.daemon_request("GET", "/api/state", info=info) if info else None
     rows = _lease_rows(state, hosts_store.load_hosts())
     if args.active:
         rows = [r for r in rows if r.get("state") not in CLOSED]
@@ -659,6 +679,8 @@ def cmd_revoke_all(args):
 # ---------------- Monitor, Files, Diagnostics, Update ----------------
 
 def cmd_monitor(args):
+    import monitor_console
+
     source_kind = "link" if args.link else "host"
     target = args.link or args.host
     if not target:
@@ -666,6 +688,7 @@ def cmd_monitor(args):
         if len(hosts) == 1:
             target = next(iter(hosts))
         else:
+            import borrower_tools
             links = borrower_tools.list_imported_links()
             if len(links) == 1:
                 source_kind, target = "link", links[0]["alias"]
@@ -744,6 +767,8 @@ def cmd_files(args):
 
 
 def cmd_check(args):
+    import relay_check
+
     if not args.json:
         return relay_check.check(args.targets or None)
     # 检查过程会逐项打印。失败时也只让 main 输出一份 JSON 错误。
@@ -773,6 +798,8 @@ def _count_active_leases() -> int:
 
 
 def cmd_update(args):
+    import updater
+
     mirror = getattr(args, "mirror", None)
     if not getattr(args, "apply", False):
         info = updater.check_for_update(mirror=mirror)
@@ -1020,7 +1047,7 @@ def build_parser() -> argparse.ArgumentParser:
     pupd.add_argument("--apply", action="store_true", help="自动下载、校验 SHA256 并原地替换升级（完整保留 data/）")
     pupd.add_argument("--force", action="store_true", help="强制覆盖重装当前版本，或在存在活跃授权时强制重启升级")
     pupd.add_argument("--mirror", default=None, help="自定义 HTTPS GitHub 镜像前缀（传 direct 禁用保底镜像）")
-    pupd.add_argument("--threads", type=int, default=updater.DEFAULT_DOWNLOAD_THREADS, help="下载并发线程数（1-8，默认 4）")
+    pupd.add_argument("--threads", type=int, default=DEFAULT_DOWNLOAD_THREADS, help="下载并发线程数（1-8，默认 4）")
     pupd.add_argument("--dir", default="", help="可选：指定要原地升级的安装目录")
     pupd.add_argument("--no-gui", action="store_true", help="[Windows] 静默原地升级，不弹出更新进度窗")
     pupd.set_defaults(fn=cmd_update)

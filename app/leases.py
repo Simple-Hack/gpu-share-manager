@@ -20,6 +20,7 @@ import time
 from client_profile import prepare, validate_profile, windows_protect
 import easytier_engine
 import hosts_store
+from lease_state import CLOSED, describe, public_row
 import link_codec
 import platform_compat
 from request_info import (
@@ -27,7 +28,6 @@ from request_info import (
     maybe_remember_device_alias, resolve_peer_label, tailnet_endpoint, validate_lan_pair,
 )
 
-CLOSED = {"已撤销", "已到期", "已停止"}
 UNIT = re.compile(r"gpu-lease-[a-f0-9]{16}")
 PROBE = Path(__file__).with_name("file_probe.py")
 spec = importlib.util.spec_from_file_location("gateway", CONTROLLER)
@@ -63,13 +63,6 @@ def validate_unit(unit):
 
 def data_root(target):
     return hosts_store.host_data_dir(target)
-
-
-def public_row(row):
-    """列表只展示公开状态，离线读取历史也不返回封存的连接配置。"""
-    return {k: v for k, v in row.items() if k not in (
-        "public_key", "peer_id", "sealed_profile", "sealed_code", "sealed_et_room",
-        "relay_ip", "ts_backup_peer_id", "ts_backup_bind", "workspace_origin")}
 
 
 @contextmanager
@@ -183,14 +176,6 @@ def purge_remote(unit, extra_dirs, *, target, origin=None):
     if not data.get("cleaned"):
         raise RuntimeError("未能确认组机工作目录已清理，记录已保留。")
     return data
-
-
-def describe(error):
-    if isinstance(error, sp.CalledProcessError):
-        return "无法完成组机 SSH 或 Tailscale 操作。请检查网络、所选主机和 SSH 登录。"
-    if isinstance(error, sp.TimeoutExpired):
-        return "连接超时。请检查中转电脑到组机的网络。"
-    return str(error)[:300] or "操作失败，请检查连接。"
 
 
 class Session:

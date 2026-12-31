@@ -11,94 +11,23 @@ import socket
 import sys
 import threading
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 
 APP_DIR = Path(__file__).resolve().parent
 if str(APP_DIR) not in sys.path:
     sys.path.insert(0, str(APP_DIR))
 
+from daemon_client import (
+    DEFAULT_PORT, daemon_lock_file, daemon_request, daemon_state_file, probe_daemon, read_daemon_info,
+)
 import hosts_store
 from leases import describe
 import platform_compat
 from service_core import ServiceCore
 from version import APP_VERSION
 
-DEFAULT_PORT = 24088
 WEB_INDEX = APP_DIR / "web" / "index.html"
 MAX_BODY_BYTES = 1024 * 1024
-NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-
-
-def daemon_state_file() -> Path:
-    return hosts_store.data_dir() / "daemon.json"
-
-
-def daemon_lock_file() -> Path:
-    return hosts_store.data_dir() / "daemon.lock"
-
-
-def read_daemon_info():
-    p = daemon_state_file()
-    if not p.is_file():
-        return None
-    try:
-        info = json.loads(p.read_text(encoding="utf-8"))
-        if isinstance(info, dict) and info.get("port") and info.get("token"):
-            return info
-    except Exception:
-        pass
-    return None
-
-
-def probe_daemon(timeout: float = 2.0):
-    """Return live daemon info dict if daemon is running and responsive, else None."""
-    info = read_daemon_info()
-    if not info:
-        return None
-    url = f"http://127.0.0.1:{int(info['port'])}/api/health"
-    req = urllib.request.Request(url, headers={"X-GPU-Token": info["token"]})
-    try:
-        with NO_PROXY_OPENER.open(req, timeout=timeout) as resp:
-            if resp.status == 200:
-                data = json.loads(resp.read(65536).decode("utf-8"))
-                if data.get("ok"):
-                    info["health"] = data
-                    return info
-    except Exception:
-        return None
-    return None
-
-
-def daemon_request(method: str, path: str, payload=None, *, timeout: float = 60.0) -> dict:
-    info = probe_daemon(timeout=2.5)
-    if not info:
-        raise RuntimeError("后台服务未运行。请先执行 `gpu-share daemon start`（或在 Linux 启用 systemd 用户服务）。")
-    url = f"http://127.0.0.1:{int(info['port'])}{path}"
-    headers = {
-        "X-GPU-Token": info["token"],
-        "X-GPU-Requested": "1",
-        "Accept": "application/json",
-    }
-    body = None
-    if payload is not None:
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        headers["Content-Type"] = "application/json; charset=utf-8"
-    req = urllib.request.Request(url, data=body, headers=headers, method=method.upper())
-    try:
-        with NO_PROXY_OPENER.open(req, timeout=timeout) as resp:
-            raw = resp.read(8 * 1024 * 1024)
-            return json.loads(raw.decode("utf-8")) if raw else {}
-    except urllib.error.HTTPError as exc:
-        raw = exc.read(65536).decode("utf-8", errors="replace")
-        try:
-            err = json.loads(raw).get("error") or raw
-        except Exception:
-            err = raw or str(exc)
-        raise RuntimeError(err) from exc
-    except urllib.error.URLError as exc:
-        raise RuntimeError(f"无法连接本机守护服务：{exc.reason}") from exc
 
 
 def _pick_port(preferred: int) -> int:

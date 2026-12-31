@@ -3,9 +3,6 @@ import json
 import os
 from pathlib import Path
 import re
-import secrets
-
-import platform_compat
 
 APP_DIR = Path(__file__).resolve().parent.parent
 HOST_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
@@ -82,6 +79,9 @@ def load_settings() -> dict:
 
 
 def save_settings(patch: dict) -> dict:
+    import secrets
+    import platform_compat
+
     cur = load_settings()
     if isinstance(patch, dict):
         if "auto_resume" in patch and patch["auto_resume"] is not None:
@@ -551,6 +551,9 @@ def load_hosts() -> dict:
 
 
 def save_hosts(hosts_map: dict) -> dict:
+    import secrets
+    import platform_compat
+
     normalized = {}
     ports = {}
     for entry in hosts_map.values():
@@ -607,6 +610,9 @@ def next_free_port(hosts_map: dict = None, start: int = 24090) -> int:
 
 def upsert_portable_ssh_entry(alias: str, hostname: str, port: int = 22, user: str = "", identity_file: str = "") -> str:
     """Write or update a Host block in <app>/data/ssh_config so imported non-OpenSSH entries stay portable."""
+    import secrets
+    import platform_compat
+
     if not SSH_HOST_RE.fullmatch(alias):
         raise ValueError("SSH 别名只能包含字母、数字、点、下划线和连字符。")
     hostname = (hostname or "").strip()
@@ -650,6 +656,8 @@ def upsert_portable_ssh_entry(alias: str, hostname: str, port: int = 22, user: s
 
 
 def ssh_base_args(host_cfg: dict) -> list:
+    import platform_compat
+
     args = [platform_compat.find_exe("ssh", "ssh")] + list(SSH_OPTS[1:])
     cfg_path = resolve_ssh_config_path(host_cfg.get("ssh_config") or "")
     if cfg_path:
